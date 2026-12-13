@@ -601,7 +601,7 @@ def test_agent_subset_tools_and_structured_output_params():
     tk = SimpleNamespace(definitions=lambda web=True: [{"name": n} for n in ("keyword_search", "read_file", "web_search")],
                          corpus=SimpleNamespace(books={}), vectors=None)
     fmt = {"type": "json_schema", "schema": _schema({"x": {"type": "string"}}, ["x"])}
-    a = Agent(tk, client=object(), tool_names=["read_file"], system="sys", output_format=fmt, effort="low")
+    a = Agent(tk, client=object(), tool_names=["read_file"], system="sys", output_format=fmt, effort="low", provider="anthropic")
     assert [d["name"] for d in a.tool_defs] == ["read_file"] and a.allowed_tools == {"read_file"}
     p = a._settings(force_answer=True)
     assert p["output_config"] == {"effort": "low", "format": fmt} and p["tool_choice"] == {"type": "none"}

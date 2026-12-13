@@ -20,8 +20,6 @@ import time
 import uuid
 from typing import Any, Awaitable, Callable
 
-import anthropic
-
 from rag.agent.callbacks import (
     AgentCallback,
     CallbackManager,
@@ -33,7 +31,7 @@ from rag.agent.callbacks import (
     TraceRecorder,
     UsageTracker,
 )
-from rag.agent.loop import Conversation
+from rag.agent.loop import Conversation, make_client
 from rag.agent.tools import Toolkit
 from rag.config import settings
 from rag.research.agents import Critic, LedgerCallback, Planner, Specialist, Team, Writer
@@ -45,14 +43,14 @@ Emit = Callable[[str, dict], Awaitable[None]]
 
 class ResearchSession:
     def __init__(self, toolkit: Toolkit, *, web: bool = settings.web_search, effort: str = settings.effort,
-                 client: anthropic.AsyncAnthropic | None = None, emit: Emit | None = None,
+                 client: Any | None = None, emit: Emit | None = None,
                  scoped_emitters: Callable[[dict], list[AgentCallback]] | None = None,
                  budget_usd: float | None = None, max_rounds: int | None = None, min_score: int | None = None,
                  concurrency: int | None = None):
         self.toolkit = toolkit
         self.web = web
         self.effort = effort
-        self.client = client or anthropic.AsyncAnthropic()
+        self.client = client or make_client()
         self.emit = emit
         self.scoped_emitters = scoped_emitters or (lambda scope: [])
         self.limits = {
@@ -86,7 +84,7 @@ class ResearchSession:
     async def run(self, conversation: Conversation, question: str) -> RunResult:
         rid = time.strftime("%Y%m%d-%H%M%S-") + "r" + uuid.uuid4().hex[:5]
         t0 = time.time()
-        config = {"mode": "research", "model": settings.claude_model, "worker_model": settings.research_worker_model,
+        config = {"mode": "research", "model": settings.model, "worker_model": settings.research_worker_model,
                   "effort": self.effort, "worker_effort": settings.research_worker_effort,
                   "critic_effort": settings.research_critic_effort, "web_search": self.web,
                   "specialists": specialists_for(self.web), **self.limits}
@@ -103,7 +101,7 @@ class ResearchSession:
             await self._emit("bus", event=ev.to_dict(), cost_usd=round(ledger.cost, 5))
 
         bus.observers.append(observe)
-        result = RunResult(run_id=rid, question=question, model=settings.claude_model)
+        result = RunResult(run_id=rid, question=question, model=settings.model)
         await self._emit("research_start", run_id=rid, question=question, config=config)
         try:
             await bus.publish(Event("research.requested", "user", {"question": question, "web": self.web, "limits": self.limits}))

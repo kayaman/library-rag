@@ -131,16 +131,24 @@ class Toolkit:
 
     @classmethod
     def load(cls, log=print) -> "Toolkit":
+        from rag.ingest.generations import active_paths
+
         t = time.time()
-        corpus = Corpus()
+        index_dir, library_dir = active_paths()
+        required = [index_dir / "manifest.json", index_dir / "chunks.jsonl", index_dir / "graph.json"]
+        empty = not any(p.exists() for p in required)
+        if not empty and not all(p.is_file() for p in required):
+            raise RuntimeError(f"Incomplete library index in {index_dir}; rebuild it with `uv run rag ingest`.")
+        corpus = Corpus(index_dir, empty=empty)
         bm25 = BM25Index(corpus)
         try:
             vectors = VectorIndex(corpus)
         except (FileNotFoundError, RuntimeError) as e:
             log(f"vector search disabled: {e}")
             vectors = None
-        graph = ConceptGraph(settings.index_dir / "graph.json", {s: b.title for s, b in corpus.books.items()})
-        fs = LibraryFS(settings.library_dir)
+        graph = ConceptGraph(None if empty else index_dir / "graph.json", {s: b.title for s, b in corpus.books.items()})
+        library_dir.mkdir(parents=True, exist_ok=True)
+        fs = LibraryFS(library_dir)
         log(f"loaded {len(corpus)} chunks, {bm25.vocabulary_size} terms, {len(graph.concepts)} concepts in {time.time() - t:.1f}s")
         return cls(corpus, bm25, vectors, graph, fs, WebReader(settings.data_dir / "web_cache"))
 

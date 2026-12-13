@@ -26,8 +26,8 @@ def _env(name: str, default: str) -> str:
 @dataclass(frozen=True)
 class Settings:
     # --- paths -------------------------------------------------------------
-    data_dir: Path = PROJECT_ROOT / "data"
-    pdf_dir: Path = field(default_factory=lambda: Path(_env("RAG_PDF_DIR", str(PROJECT_ROOT / "data" / "pdfs"))))
+    data_dir: Path = field(default_factory=lambda: Path(_env("RAG_DATA_DIR", str(PROJECT_ROOT / "data"))))
+    pdf_dir: Path = field(default_factory=lambda: Path(_env("RAG_PDF_DIR", str(Path(_env("RAG_DATA_DIR", str(PROJECT_ROOT / "data"))) / "pdfs"))))
 
     @property
     def index_dir(self) -> Path:
@@ -44,6 +44,10 @@ class Settings:
         return self.data_dir / "traces"
 
     # --- models --------------------------------------------------------------
+    llm_provider: str = _env("RAG_LLM_PROVIDER", "bedrock")
+    bedrock_model: str = _env("RAG_BEDROCK_MODEL", "amazon.nova-micro-v1:0")
+    bedrock_region: str = _env("AWS_REGION", _env("AWS_DEFAULT_REGION", "us-east-1"))
+    max_output_tokens: int = int(_env("RAG_MAX_OUTPUT_TOKENS", "2048"))
     claude_model: str = _env("RAG_CLAUDE_MODEL", "claude-sonnet-5-5")
     effort: str = _env("RAG_EFFORT", "medium")  # low | medium | high | xhigh | max
     max_agent_iterations: int = int(_env("RAG_MAX_ITERATIONS", "16"))
@@ -57,7 +61,9 @@ class Settings:
     research_budget_usd: float = float(_env("RAG_RESEARCH_BUDGET_USD", "0.40"))  # hard stop per question
     research_min_score: int = int(_env("RAG_RESEARCH_MIN_SCORE", "7"))  # every rubric score must reach this
     research_concurrency: int = int(_env("RAG_RESEARCH_CONCURRENCY", "3"))  # subagents running at once
-    research_worker_model: str = _env("RAG_RESEARCH_WORKER_MODEL", _env("RAG_CLAUDE_MODEL", "claude-sonnet-5-5"))
+    research_worker_model: str = _env("RAG_RESEARCH_WORKER_MODEL", _env("RAG_BEDROCK_MODEL", "amazon.nova-micro-v1:0")
+                                      if _env("RAG_LLM_PROVIDER", "bedrock") == "bedrock"
+                                      else _env("RAG_CLAUDE_MODEL", "claude-sonnet-5-5"))
     research_worker_effort: str = _env("RAG_RESEARCH_WORKER_EFFORT", "low")
     research_critic_effort: str = _env("RAG_RESEARCH_CRITIC_EFFORT", "medium")
 
@@ -71,11 +77,29 @@ class Settings:
     chunk_max_words: int = int(_env("RAG_CHUNK_MAX_WORDS", "420"))
     chunk_overlap_words: int = int(_env("RAG_CHUNK_OVERLAP", "60"))
 
+    # --- public deployment ----------------------------------------------------
+    # Public mode isolates browser conversations and protects administration.
+    # It is off by default for the local single-user experience.
+    public_mode: bool = _env("RAG_PUBLIC_MODE", "0").lower() not in ("0", "false", "no", "off")
+    admin_token: str = _env("RAG_ADMIN_TOKEN", "")
+    trust_proxy: bool = _env("RAG_TRUST_PROXY", "0").lower() in ("1", "true", "yes", "on")
+    chat_requests_per_minute: int = int(_env("RAG_CHAT_PER_MINUTE", "6"))
+    chat_requests_per_day: int = int(_env("RAG_CHAT_PER_DAY", "60"))
+    research_requests_per_day: int = int(_env("RAG_RESEARCH_PER_DAY", "3"))
+    max_concurrent_chats: int = int(_env("RAG_MAX_CONCURRENT_CHATS", "2"))
+
+    @property
+    def model(self) -> str:
+        return self.bedrock_model if self.llm_provider == "bedrock" else self.claude_model
+
 
 settings = Settings()
 
 # Claude list prices, $ per million tokens. Used only for the cost readout.
 PRICES = {
+    # Nova Micro, on-demand in us-east-1, USD per million tokens. Estimates;
+    # check AWS pricing for the deployment region and current rates.
+    "amazon.nova-micro-v1:0": {"input": 0.035, "output": 0.14, "cache_read": 0.00875, "cache_write": 0.035},
     "claude-opus-5-5": {"input": 4.00, "output": 20.00, "cache_read": 0.20, "cache_write": 5.00},
     "claude-sonnet-5-5": {"input": 2.00, "output": 10.00, "cache_read": 0.10, "cache_write": 2.50},
     "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write": 0.125},

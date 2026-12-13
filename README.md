@@ -16,7 +16,7 @@ The agent has four families of search and chooses among them per question:
 ## Quick start
 
 ```bash
-cp .env.example .env            # set ANTHROPIC_API_KEY and VOYAGE_API_KEY
+cp .env.example .env            # set VOYAGE_API_KEY for embeddings; Bedrock uses AWS credentials
 uv sync
 uv run rag ingest               # PDFs in data/pdfs -> library, chunks, graph, vectors
 uv run rag serve                # http://127.0.0.1:8000
@@ -27,6 +27,25 @@ uv run pytest                   # unit tests for the from-scratch pieces
 `uv run rag ingest --no-embed` runs every local step in about 5 seconds and makes no API calls. Keyword, graph and structure search then work; vector search turns on once embeddings exist.
 
 **Voyage rate limits:** a Voyage account without a payment method is limited to 3 requests/min and 10K tokens/min, so embedding the ~4M-token corpus would take hours. After you add a payment method the limits lift within minutes, and the 200M free tokens still apply, so this corpus costs nothing. Embedding is resumable: progress is cached per chunk in `data/index/embedding_cache/`, and re-running `ingest` picks up where it stopped.
+
+## Public deployment on AWS
+
+The included `Dockerfile`, `compose.yaml`, `Caddyfile`, and `deploy/cloudformation.yaml` run one low-cost host: Caddy terminates HTTPS and proxies only to the application container. Chat and research use Amazon Nova Micro on Bedrock by default; uploads use the durable SQLite-backed ingestion queue.
+
+1. Create a small EC2 instance in the desired region with an encrypted EBS volume. Attach a least-privilege IAM role allowing only the configured Bedrock model inference actions and, preferably, access through SSM Session Manager rather than inbound SSH.
+2. Point `rag.ai-assisted.dev` in Route 53 to the instance's public IP/Elastic IP. Open only TCP 80 and 443 publicly; do not publish the application port.
+3. On the host, copy `.env.production.example` to `.env.production`, set a long random `RAG_ADMIN_TOKEN`, the certificate email, AWS region, and optional Voyage key.
+4. Start it:
+
+   ```bash
+   docker compose up --build -d
+   docker compose logs -f caddy app
+   ```
+
+5. Open the site, choose **Add a book…**, and enter the administrator token when prompted. Visitors can chat without an account; their conversations are isolated, while uploads, jobs, traces, and original PDF downloads require administrator access.
+6. Back up the host's `data/` directory and Caddy volumes. `data/` contains the PDFs, generated library generations, embedding cache, jobs, conversations, and logs.
+
+For a stronger public edge, put the host behind CloudFront/WAF in the security group and restrict the origin accordingly. The application-level administrator and rate-limit controls remain necessary behind any proxy.
 
 ## How it fits together
 
@@ -87,7 +106,7 @@ Click **Add a book…** in the sidebar, or drop a PDF anywhere on the page. A ca
 8. **Embed new chunks**, batch by batch.
 9. **Reload the search indexes.** The book is searchable without a restart, and **Ask about this book** starts a question.
 
-Each book's extraction is cached in `data/index/books/`, so adding a book extracts only that PDF, and only its chunks are sent to Voyage. A typical book is ready in a few seconds. A PDF that can't be read is removed again rather than kept. Reloading the page mid-run picks the progress back up (`GET /api/jobs`, `GET /api/jobs/<id>/events`). From the terminal, put the PDF in `data/pdfs/` and run `uv run rag ingest`.
+Uploads are streamed to managed storage and placed on a durable SQLite-backed queue, so ingestion survives page reloads and server restarts; failed jobs can be retried from the UI. Each rebuild is written to a new library generation and published atomically, leaving the previous searchable library intact if a build fails. Each book's extraction is cached under `data/index/books/`, so adding a book extracts only that PDF, and only its chunks are sent to Voyage. Reloading the page mid-run picks the progress back up (`GET /api/jobs`, `GET /api/jobs/<id>/events`). From the terminal, put the PDF in `data/pdfs/` and run `uv run rag ingest`.
 
 ## Web search (from scratch)
 

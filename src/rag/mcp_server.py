@@ -79,13 +79,16 @@ class LiveToolkit:
     """The toolkit, reloaded when the index on disk changes (e.g. a book was added)."""
 
     def __init__(self, toolkit: Toolkit | None = None, manifest: Path | None = None):
-        self._manifest = manifest or settings.index_dir / "manifest.json"
+        self._manifest = manifest
         self._lock = threading.Lock()
         self._mtime = self._stamp()
         self.toolkit = toolkit or Toolkit.load(log=log.info)
 
-    def _stamp(self) -> float:
-        return self._manifest.stat().st_mtime if self._manifest.exists() else 0.0
+    def _stamp(self):
+        path = self._manifest or (settings.data_dir / "current.json")
+        if not path.exists() and self._manifest is None:
+            path = settings.index_dir / "manifest.json"
+        return (str(path), path.stat().st_mtime_ns) if path.exists() else (str(path), 0)
 
     def get(self) -> Toolkit:
         with self._lock:

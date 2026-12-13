@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
@@ -49,15 +50,17 @@ def _process(pdf: Path) -> tuple[dict, list[dict]]:
 
 
 def run(embed: bool = True, progress: Progress | None = None, focus: Path | None = None,
-        pdf_dir: Path | None = None, index_dir: Path | None = None, library_dir: Path | None = None) -> dict:
+        pdf_dir: Path | None = None, index_dir: Path | None = None, library_dir: Path | None = None,
+        pdfs: list[Path] | None = None, cache_dir: Path | None = None,
+        embedding_cache_dir: Path | None = None, previous_index_dir: Path | None = None) -> dict:
     p = progress or Progress(printer)
     pdf_dir = pdf_dir or settings.pdf_dir
     index_dir = index_dir or settings.index_dir
     library_dir = library_dir or settings.library_dir
-    cache_dir = index_dir / "books"
+    cache_dir = cache_dir or index_dir / "books"
     for d in (index_dir, library_dir, cache_dir):
         d.mkdir(parents=True, exist_ok=True)
-    pdfs = sorted(pdf_dir.glob("*.pdf"))
+    pdfs = sorted(pdfs if pdfs is not None else pdf_dir.glob("*.pdf"))
     if not pdfs:
         raise RuntimeError(f"No PDFs found in {pdf_dir}")
     t0 = time.time()
@@ -109,11 +112,24 @@ def run(embed: bool = True, progress: Progress | None = None, focus: Path | None
     books: list[Book] = []
     entries: dict[str, list[IndexEntry]] = {}
     focus_slug = None
+    previous_manifest = previous_index_dir / "manifest.json" if previous_index_dir else None
+    previous = json.loads(previous_manifest.read_text()) if previous_manifest and previous_manifest.exists() else {}
+    existing_slugs = {b["file"]: b["slug"] for b in previous.get("books", [])}
+    reserved_slugs = set(existing_slugs.values())
+    used_slugs: set[str] = set()
     for pdf in pdfs:
         book_d, ents = raw[pdf]
         book = Book.from_dict(book_d)
-        while any(b.slug == book.slug for b in books):  # two PDFs with the same title
-            book.slug += "-2"
+        book.file = str(pdf.relative_to(pdf_dir))
+        base = book.slug or "book"
+        if book.file in existing_slugs:
+            book.slug = existing_slugs[book.file]
+        else:
+            n = 2
+            while book.slug in reserved_slugs or book.slug in used_slugs or not book.slug:
+                book.slug = f"{base}-{n}"
+                n += 1
+        used_slugs.add(book.slug)
         assign_files(book)
         books.append(book)
         entries[book.slug] = [IndexEntry(**e) for e in ents]
@@ -135,6 +151,8 @@ def run(embed: bool = True, progress: Progress | None = None, focus: Path | None
     # ---- 4. chunks -------------------------------------------------------------
     with p.step("chunk", "Split into chunks") as st:
         chunks = [c for b in books for c in chunk_book(b)]
+        if not chunks or (focus_slug and not any(c.book == focus_slug for c in chunks)):
+            raise RuntimeError("The PDF did not produce searchable text.")
         with open(index_dir / "chunks.jsonl", "w") as f:
             for c in chunks:
                 f.write(json.dumps(c.to_dict()) + "\n")
@@ -153,8 +171,9 @@ def run(embed: bool = True, progress: Progress | None = None, focus: Path | None
     with p.step("graph", "Rebuild the concept graph") as st:
         old_keys: set[str] = set()
         old_edges = 0
-        if (index_dir / "graph.json").exists():
-            old = json.loads((index_dir / "graph.json").read_text())
+        old_graph = (previous_index_dir or index_dir) / "graph.json"
+        if old_graph.exists():
+            old = json.loads(old_graph.read_text())
             old_keys, old_edges = set(old["concepts"]), sum(len(v) for v in old["edges"].values()) // 2
         graph = build_graph(books, entries)
         (index_dir / "graph.json").write_text(json.dumps(graph))
@@ -187,19 +206,17 @@ def run(embed: bool = True, progress: Progress | None = None, focus: Path | None
     with p.step("embed", f"Embed new chunks ({settings.voyage_model})") as st:
         if not embed:
             st.skip("skipped (--no-embed)")
+        elif not os.environ.get("VOYAGE_API_KEY"):
+            st.skip("VOYAGE_API_KEY is not set; keyword and graph search remain available")
         else:
             from rag.ingest.embed import embed_chunks
 
-            try:
-                vecs, stats = embed_chunks(chunks, index_dir, log=lambda m: None,
-                                           on_progress=lambda done, total, tokens: st.progress(done, total, f"chunks · {tokens:,} tokens"))
-            except RuntimeError as e:  # no key, or another ingest holds the cache
-                st.skip(f"skipped: {e}")
-            else:
-                np.save(index_dir / "embeddings.npy", vecs)
-                (index_dir / "embeddings.json").write_text(json.dumps(
-                    {"model": settings.voyage_model, "dim": settings.embedding_dim, "chunk_ids": [c.id for c in chunks]}))
-                st.done(f"{stats['embedded']:,} embedded, {stats['cached']:,} already cached", **stats)
+            vecs, stats = embed_chunks(chunks, index_dir, cache_dir=embedding_cache_dir, log=lambda m: None,
+                                       on_progress=lambda done, total, tokens: st.progress(done, total, f"chunks · {tokens:,} tokens"))
+            np.save(index_dir / "embeddings.npy", vecs)
+            (index_dir / "embeddings.json").write_text(json.dumps(
+                {"model": settings.voyage_model, "dim": settings.embedding_dim, "chunk_ids": [c.id for c in chunks]}))
+            st.done(f"{stats['embedded']:,} embedded, {stats['cached']:,} already cached", **stats)
 
     manifest["duration_s"] = round(time.time() - t0, 1)
     manifest["focus"] = focus_slug

@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     title    TEXT NOT NULL,
     created  REAL NOT NULL,
     updated  REAL NOT NULL,
-    messages TEXT NOT NULL
+    messages TEXT NOT NULL,
+    owner    TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS runs (
     conv_id  TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -59,14 +60,20 @@ class Store:
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.execute("PRAGMA journal_mode = WAL")
         self.db.executescript(SCHEMA)
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(conversations)")}
+        if "owner" not in columns:
+            self.db.execute("ALTER TABLE conversations ADD COLUMN owner TEXT NOT NULL DEFAULT ''")
+            self.db.commit()
 
     def save(self, conv, run_index: int | None = None, record: dict | None = None) -> None:
         """Upsert a conversation and, optionally, one of its runs."""
+        owner = getattr(conv, "owner", "") or ""
         with self._lock, self.db:
             self.db.execute(
-                "INSERT INTO conversations (id, title, created, updated, messages) VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET title=excluded.title, updated=excluded.updated, messages=excluded.messages",
-                (conv.id, conv.title or "", conv.created, time.time(), json.dumps(to_jsonable(conv.messages))),
+                "INSERT INTO conversations (id, title, created, updated, messages, owner) VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET title=excluded.title, updated=excluded.updated, messages=excluded.messages, "
+                "owner=CASE WHEN excluded.owner <> '' THEN excluded.owner ELSE conversations.owner END",
+                (conv.id, conv.title or "", conv.created, time.time(), json.dumps(to_jsonable(conv.messages)), owner),
             )
             if record is not None and run_index is not None:
                 self.db.execute(
@@ -79,8 +86,8 @@ class Store:
         """All conversations (oldest first) and their runs, as plain dicts."""
         with self._lock:
             convs = [
-                {"id": r[0], "title": r[1], "created": r[2], "updated": r[3], "messages": json.loads(r[4])}
-                for r in self.db.execute("SELECT id, title, created, updated, messages FROM conversations ORDER BY created")
+                {"id": r[0], "title": r[1], "created": r[2], "updated": r[3], "messages": json.loads(r[4]), "owner": r[5] or ""}
+                for r in self.db.execute("SELECT id, title, created, updated, messages, owner FROM conversations ORDER BY created")
             ]
             runs: dict[str, list[dict]] = {}
             for cid, question, effort, asked_at, events in self.db.execute(

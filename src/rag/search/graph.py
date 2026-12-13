@@ -19,8 +19,8 @@ EDGE_LABEL = {"subtopic": "sub-topic", "see_also": "see also", "related": "co-oc
 
 
 class ConceptGraph:
-    def __init__(self, path: Path, book_titles: dict[str, str]):
-        g = json.loads(path.read_text())
+    def __init__(self, path: Path | None, book_titles: dict[str, str]):
+        g = json.loads(path.read_text()) if path is not None else {"concepts": {}, "aliases": {}, "edges": {}, "sections": {}}
         self.concepts: dict[str, dict] = g["concepts"]
         self.aliases: dict[str, str] = g["aliases"]
         self.edges: dict[str, list] = g["edges"]

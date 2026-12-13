@@ -1,0 +1,219 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Library RAG at rag.ai-assisted.dev
+
+Parameters:
+  AdminToken:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: Administrator token for uploads, jobs, traces and PDF downloads.
+  SourceBucketName:
+    Type: String
+    Description: Private bucket used once to stage the application bundle.
+  HostedZoneId:
+    Type: String
+    Default: Z07221722H7RSRK5HOSZV
+  InstanceType:
+    Type: String
+    Default: t4g.small
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+  VoyageApiKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Optional Voyage API key for vector embeddings.
+
+Conditions:
+  HasVoyageKey: !Not [!Equals [!Ref VoyageApiKey, ""]]
+
+Resources:
+  SourceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref SourceBucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  AdminTokenSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: rag/admin-token
+      SecretString: !Ref AdminToken
+
+  VoyageKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: HasVoyageKey
+    Properties:
+      Name: rag/voyage-key
+      SecretString: !Ref VoyageApiKey
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: BedrockNovaMicro
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  - !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.amazon.nova-micro-v1:0
+                  - arn:aws:bedrock:*::foundation-model/amazon.nova-micro-v1:0
+        - PolicyName: RuntimeConfiguration
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref AdminTokenSecret
+                  - !If [HasVoyageKey, !Ref VoyageKeySecret, !Ref AWS::NoValue]
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:aws:s3:::${SourceBucket}/rag-source.tar.gz
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref InstanceRole
+
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Library RAG public web ports
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS certificate challenges and redirect to HTTPS
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS
+      Tags:
+        - Key: Name
+          Value: library-rag-web
+
+  ElasticIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+
+  ElasticIPAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt ElasticIP.AllocationId
+      InstanceId: !Ref Instance
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfile
+      SecurityGroupIds:
+        - !GetAtt SecurityGroup.GroupId
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 40
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 2
+      Tags:
+        - Key: Name
+          Value: library-rag
+        - Key: Project
+          Value: library-rag
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          exec > >(tee -a /var/log/rag-bootstrap.log) 2>&1
+          dnf -y install docker tar gzip awscli || dnf -y install docker tar gzip
+          systemctl enable --now docker
+          mkdir -p /usr/local/lib/docker/cli-plugins
+          if [ "$(uname -m)" = "aarch64" ]; then arch=linux-aarch64; else arch=linux-x86_64; fi
+          curl -fsSL https://github.com/docker/compose/releases/download/v2.32.4/docker-compose-$arch -o /usr/local/lib/docker/cli-plugins/docker-compose
+          chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+          command -v aws
+          for attempt in $(seq 1 60); do
+            if aws s3 cp s3://${SourceBucket}/rag-source.tar.gz /tmp/rag-source.tar.gz; then
+              break
+            fi
+            sleep 10
+          done
+          test -s /tmp/rag-source.tar.gz
+          mkdir -p /opt/rag/data
+          tar -xzf /tmp/rag-source.tar.gz -C /opt/rag
+          cd /opt/rag
+          ADMIN_TOKEN=$(aws secretsmanager get-secret-value --secret-id rag/admin-token --query SecretString --output text)
+          VOYAGE_VALUE=$(aws secretsmanager get-secret-value --secret-id rag/voyage-key --query SecretString --output text 2>/dev/null || true)
+          cat > .env.production <<EOF
+          RAG_DOMAIN=rag.ai-assisted.dev
+          RAG_ADMIN_TOKEN=$ADMIN_TOKEN
+          RAG_LLM_PROVIDER=bedrock
+          RAG_BEDROCK_MODEL=amazon.nova-micro-v1:0
+          AWS_REGION=${AWS::Region}
+          RAG_MAX_OUTPUT_TOKENS=2048
+          RAG_RESEARCH_BUDGET_USD=0.02
+          VOYAGE_API_KEY=$VOYAGE_VALUE
+          RAG_PUBLIC_MODE=1
+          RAG_TRUST_PROXY=1
+          RAG_CHAT_PER_MINUTE=6
+          RAG_CHAT_PER_DAY=60
+          RAG_RESEARCH_PER_DAY=3
+          RAG_MAX_CONCURRENT_CHATS=2
+          RAG_WEB_SEARCH=1
+          EOF
+          chmod 600 .env.production
+          chown -R ec2-user:ec2-user /opt/rag
+          docker compose up --build -d
+          docker compose ps
+
+  DnsRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: rag.ai-assisted.dev.
+      Type: A
+      TTL: 300
+      ResourceRecords:
+        - !GetAtt ElasticIP.PublicIp
+
+Outputs:
+  InstanceId:
+    Value: !Ref Instance
+  PublicIp:
+    Value: !GetAtt ElasticIP.PublicIp
+  SourceBucket:
+    Value: !Ref SourceBucket
+  HostedZoneId:
+    Value: !Ref HostedZoneId

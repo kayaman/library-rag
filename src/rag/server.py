@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import tempfile
 import time
+import uuid
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -42,26 +47,139 @@ class State:
     conversations: dict[str, Conversation] = {}
     ui_runs: dict[str, list[dict]] = {}  # conversation id -> [{question, effort, asked_at, events}]
     locks: dict[str, asyncio.Lock] = {}
+    rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+    active_chats: int = 0
 
 
 state = State()
+VISITOR_COOKIE = "rag_visitor"
+ADMIN_COOKIE = "rag_admin"
+VISITOR_ID = re.compile(r"^[a-f0-9]{32}$")
+
+
+def _secure(request: Request) -> bool:
+    return request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
+
+
+def _admin_cookie_value(request: Request) -> str:
+    expires = int(time.time()) + 30 * 24 * 60 * 60
+    signature = hmac.new(settings.admin_token.encode(), str(expires).encode(), hashlib.sha256).hexdigest()
+    return f"{expires}.{signature}"
+
+
+def _valid_admin_cookie(value: str) -> bool:
+    if not settings.admin_token or "." not in value:
+        return False
+    expires_text, signature = value.split(".", 1)
+    try:
+        expires = int(expires_text)
+    except ValueError:
+        return False
+    expected = hmac.new(settings.admin_token.encode(), expires_text.encode(), hashlib.sha256).hexdigest()
+    return expires >= int(time.time()) and hmac.compare_digest(signature, expected)
+
+
+def _is_admin(request: Request) -> bool:
+    if not settings.public_mode:
+        return True
+    if not settings.admin_token:
+        return False
+    supplied = request.headers.get("x-rag-admin", "")
+    authorization = request.headers.get("authorization", "")
+    if authorization.lower().startswith("bearer "):
+        supplied = authorization[7:]
+    if supplied and hmac.compare_digest(supplied, settings.admin_token):
+        return True
+    return _valid_admin_cookie(request.cookies.get(ADMIN_COOKIE, ""))
+
+
+def _require_admin(request: Request) -> None:
+    if not _is_admin(request):
+        raise HTTPException(401, "administrator access required")
+
+
+def _visitor_id(request: Request) -> str:
+    if not settings.public_mode:
+        return "local"
+    value = request.cookies.get(VISITOR_COOKIE, "")
+    return value if VISITOR_ID.match(value) else ""
+
+
+def _owner(request: Request) -> str:
+    return "admin" if _is_admin(request) else _visitor_id(request)
+
+
+def _owns(request: Request, conv: Conversation | None) -> bool:
+    if conv is None or _is_admin(request) or not settings.public_mode:
+        return conv is not None
+    return bool(conv.owner) and conv.owner == _visitor_id(request)
+
+
+def _client_ip(request: Request) -> str:
+    if settings.trust_proxy:
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            return forwarded.split(",", 1)[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _rate_allow(request: Request, bucket: str, limit: int, window_seconds: int) -> bool:
+    if not settings.public_mode or _is_admin(request) or limit <= 0:
+        return True
+    key = f"{bucket}:{_client_ip(request)}"
+    now = time.time()
+    hits = state.rate_buckets[key]
+    while hits and now - hits[0] >= window_seconds:
+        hits.popleft()
+    if len(hits) >= limit:
+        return False
+    hits.append(now)
+    return True
+
+
+def _too_many(message: str) -> HTTPException:
+    return HTTPException(429, message, headers={"Retry-After": "60"})
+
+
+async def security_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("Content-Security-Policy",
+                                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                                "style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self'; "
+                                "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if _secure(request):
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    if settings.public_mode and not _visitor_id(request) and request.url.path.startswith(("/api/", "/")):
+        response.set_cookie(VISITOR_COOKIE, uuid.uuid4().hex, max_age=365 * 24 * 60 * 60,
+                            path="/", secure=_secure(request), httponly=True, samesite="lax")
+    return response
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     setup_logging()
+    if settings.public_mode and not settings.admin_token:
+        log.warning("public mode is enabled without RAG_ADMIN_TOKEN; administrator routes will remain unavailable")
     state.toolkit = await asyncio.to_thread(Toolkit.load, log.info)
     state.store = Store(settings.data_dir / "rag.db")
     state.jobs = JobManager(on_ready=_reload_toolkit)
     convs, runs = state.store.load()
     for c in convs:
-        state.conversations[c["id"]] = Conversation(id=c["id"], messages=c["messages"], title=c["title"], created=c["created"])
+        state.conversations[c["id"]] = Conversation(id=c["id"], messages=c["messages"], title=c["title"], created=c["created"], owner=c.get("owner", ""))
     state.ui_runs.update(runs)
     log.info("loaded %d saved conversations from %s", len(convs), state.store.path)
-    yield
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(state.jobs.close)
 
 
 app = FastAPI(title="Library RAG", lifespan=lifespan)
+app.middleware("http")(security_middleware)
 app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
 
@@ -71,8 +189,25 @@ async def index():
 
 
 @app.get("/traces")
-async def traces_page():
+async def traces_page(request: Request):
+    _require_admin(request)
     return FileResponse(WEB_DIR / "traces.html")
+
+
+class AdminSessionRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+
+
+@app.post("/api/admin/session")
+async def admin_session(req: AdminSessionRequest, request: Request):
+    if not settings.public_mode:
+        return {"ok": True, "admin": True}
+    if not settings.admin_token or not hmac.compare_digest(req.token, settings.admin_token):
+        raise HTTPException(401, "invalid administrator token")
+    response = JSONResponse({"ok": True, "admin": True})
+    response.set_cookie(ADMIN_COOKIE, _admin_cookie_value(request), max_age=30 * 24 * 60 * 60,
+                        path="/", secure=_secure(request), httponly=True, samesite="lax")
+    return response
 
 
 def _reload_toolkit(log) -> dict:
@@ -88,50 +223,103 @@ def _reload_toolkit(log) -> dict:
             "concepts": st["graph"]["concepts"], "edges": st["graph"]["edges"]}
 
 
-@app.post("/api/books")
+@app.post("/api/books", status_code=202)
 async def add_book(request: Request, filename: str = "book.pdf"):
     """Upload a PDF (raw request body) and start adding it to the library."""
-    if int(request.headers.get("content-length") or 0) > MAX_UPLOAD_BYTES:
-        raise HTTPException(413, f"the file is larger than {MAX_UPLOAD_BYTES // 2**20} MB")
-    data = await request.body()
+    _require_admin(request)
     try:
-        job = state.jobs.start(data, filename)
+        declared = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        raise HTTPException(400, "invalid content length") from None
+    if declared < 0:
+        raise HTTPException(400, "invalid content length")
+    if declared > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, f"the file is larger than {MAX_UPLOAD_BYTES // 2**20} MB")
+    settings.pdf_dir.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=settings.pdf_dir, prefix=".upload-", delete=False) as f:
+            temporary = Path(f.name)
+            digest = hashlib.sha256()
+            size = 0
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(413, f"the file is larger than {MAX_UPLOAD_BYTES // 2**20} MB")
+                digest.update(chunk)
+                f.write(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+        job = await asyncio.to_thread(state.jobs.enqueue, temporary, filename, digest.hexdigest(), size)
     except UploadError as e:
-        raise HTTPException(409 if "another book" in str(e) else 400, str(e)) from None
+        raise HTTPException(409 if "already" in str(e) else 400, str(e)) from None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     return job.summary()
 
 
 @app.get("/api/jobs")
-async def list_jobs():
-    return [j.summary() for j in sorted(state.jobs.jobs.values(), key=lambda j: -j.created)]
+async def list_jobs(request: Request):
+    _require_admin(request)
+    return [j.summary() for j in await asyncio.to_thread(state.jobs.list)]
+
+
+@app.post("/api/jobs/{job_id}/retry", status_code=202)
+async def retry_job(job_id: str, request: Request):
+    _require_admin(request)
+    try:
+        return (await asyncio.to_thread(state.jobs.retry, job_id)).summary()
+    except KeyError:
+        raise HTTPException(404, "no such job") from None
+    except UploadError as e:
+        raise HTTPException(409, str(e)) from None
 
 
 @app.get("/api/jobs/{job_id}/events")
-async def job_events(job_id: str):
-    job = state.jobs.jobs.get(job_id)
+async def job_events(job_id: str, request: Request, after: int = 0):
+    _require_admin(request)
+    job = await asyncio.to_thread(state.jobs.get, job_id)
     if job is None:
         raise HTTPException(404, "no such job")
 
     async def stream():
-        q = state.jobs.subscribe(job)
-        try:
-            yield _sse({"type": "job", **job.summary()})
-            while (ev := await q.get()) is not None:
-                yield _sse(ev)
-            yield _sse({"type": "job", **job.summary()})
-        finally:
-            state.jobs.unsubscribe(job, q)
+        cursor = max(0, after)
+        last_keepalive = time.monotonic()
+        yield _sse({"type": "job", **job.summary()})
+        while True:
+            for seq, ev in await asyncio.to_thread(state.jobs.events_after, job_id, cursor):
+                cursor = seq
+                yield f"id: {seq}\n" + _sse({**ev, "seq": seq})
+            job_now = await asyncio.to_thread(state.jobs.get, job_id)
+            if job_now is None:
+                return
+            if job_now.status in ("done", "error"):
+                # The terminal event and status commit together. Read once more
+                # after the status check to cover a commit between the queries.
+                for seq, ev in await asyncio.to_thread(state.jobs.events_after, job_id, cursor):
+                    cursor = seq
+                    yield f"id: {seq}\n" + _sse({**ev, "seq": seq})
+                yield _sse({"type": "job", **job_now.summary()})
+                return
+            if time.monotonic() - last_keepalive >= 15:
+                yield ": keepalive\n\n"
+                last_keepalive = time.monotonic()
+            await asyncio.sleep(0.5)
 
     return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.get("/api/info")
-async def info():
+async def info(request: Request):
     tk = state.toolkit
     return {
-        "model": settings.claude_model,
-        "effort": settings.effort,
-        "efforts": EFFORTS,
+        "model": settings.model,
+        "provider": settings.llm_provider,
+        "admin": _is_admin(request),
+        "public_mode": settings.public_mode,
+        "effort": "low" if settings.llm_provider == "bedrock" else settings.effort,
+        "efforts": ("low",) if settings.llm_provider == "bedrock" else EFFORTS,
         "web_search": settings.web_search,
         "anthropic_key": bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")),
         "voyage_key": bool(os.environ.get("VOYAGE_API_KEY")),
@@ -142,20 +330,25 @@ async def info():
 
 
 @app.get("/api/conversations")
-async def list_conversations():
-    convs = sorted(state.conversations.values(), key=lambda c: -c.created)
+async def list_conversations(request: Request):
+    convs = [c for c in state.conversations.values() if _owns(request, c)]
+    convs.sort(key=lambda c: -c.created)
     return [{"id": c.id, "title": c.title, "created": c.created, "turns": len(state.ui_runs.get(c.id, []))} for c in convs]
 
 
 @app.get("/api/conversations/{cid}")
-async def get_conversation(cid: str):
-    if cid not in state.conversations:
+async def get_conversation(cid: str, request: Request):
+    conv = state.conversations.get(cid)
+    if not _owns(request, conv):
         raise HTTPException(404, "no such conversation")
-    return {"id": cid, "title": state.conversations[cid].title, "runs": state.ui_runs.get(cid, [])}
+    return {"id": cid, "title": conv.title, "runs": state.ui_runs.get(cid, [])}
 
 
 @app.delete("/api/conversations/{cid}")
-async def delete_conversation(cid: str):
+async def delete_conversation(cid: str, request: Request):
+    conv = state.conversations.get(cid)
+    if not _owns(request, conv):
+        raise HTTPException(404, "no such conversation")
     if state.locks.get(cid) and state.locks[cid].locked():
         raise HTTPException(409, "this conversation is still answering a question")
     state.conversations.pop(cid, None)
@@ -173,15 +366,31 @@ class ChatRequest(BaseModel):
 
 
 @app.post("/api/chat")
-async def chat(req: ChatRequest):
-    effort = req.effort if req.effort in EFFORTS else settings.effort
+async def chat(req: ChatRequest, request: Request):
+    effort = "low" if settings.llm_provider == "bedrock" else (req.effort if req.effort in EFFORTS else settings.effort)
+    if not _is_admin(request):
+        if not _rate_allow(request, "chat-minute", settings.chat_requests_per_minute, 60):
+            raise _too_many("too many questions; wait a minute and try again")
+        if not _rate_allow(request, "chat-day", settings.chat_requests_per_day, 86400):
+            raise _too_many("daily question limit reached")
+        if req.mode == "research" and not _rate_allow(request, "research-day", settings.research_requests_per_day, 86400):
+            raise _too_many("daily research limit reached")
     conv = state.conversations.get(req.conversation_id or "")
+    if conv is not None and not _owns(request, conv):
+        raise HTTPException(404, "no such conversation")
     if conv is None:
-        conv = Conversation()
+        if req.conversation_id and settings.public_mode and not _is_admin(request):
+            raise HTTPException(404, "no such conversation")
+        conv = Conversation(owner=_owner(request))
         state.conversations[conv.id] = conv
     lock = state.locks.setdefault(conv.id, asyncio.Lock())
     if lock.locked():
         raise HTTPException(409, "this conversation is already answering a question")
+    counted = not _is_admin(request)
+    if counted and state.active_chats >= max(1, settings.max_concurrent_chats):
+        raise _too_many("the assistant is busy; try again shortly")
+    if counted:
+        state.active_chats += 1
 
     queue: asyncio.Queue = asyncio.Queue()
     record = {"question": req.message, "effort": effort, "asked_at": time.time(), "events": [], "mode": req.mode}
@@ -211,6 +420,8 @@ async def chat(req: ChatRequest):
                     await asyncio.to_thread(state.store.save, conv, run_index, record)
                 except Exception:
                     log.exception("could not save conversation %s", conv.id)
+                if counted:
+                    state.active_chats = max(0, state.active_chats - 1)
                 await queue.put(None)
 
     async def events():
@@ -227,8 +438,10 @@ async def chat(req: ChatRequest):
 
 
 @app.get("/api/conversations/{cid}/runs/{idx}/export")
-async def export_run(cid: str, idx: int, format: Literal["md", "pdf"] = "md"):
+async def export_run(cid: str, idx: int, request: Request, format: Literal["md", "pdf"] = "md"):
     """Download one answer as Markdown or PDF."""
+    if not _owns(request, state.conversations.get(cid)):
+        raise HTTPException(404, "no such conversation")
     runs = state.ui_runs.get(cid, [])
     if not 0 <= idx < len(runs):
         raise HTTPException(404, "no such answer")
@@ -274,7 +487,8 @@ def _trace_summary(path: Path) -> dict | None:
 
 
 @app.get("/api/traces")
-async def list_traces(limit: int = 200):
+async def list_traces(request: Request, limit: int = 200):
+    _require_admin(request)
     def scan():
         files = sorted(settings.traces_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
         return [t for t in (_trace_summary(p) for p in files) if t]
@@ -282,7 +496,8 @@ async def list_traces(limit: int = 200):
 
 
 @app.get("/api/traces/{run_id}")
-async def get_trace(run_id: str):
+async def get_trace(run_id: str, request: Request):
+    _require_admin(request)
     if not RUN_ID.match(run_id):
         raise HTTPException(400, "bad run id")
     path = settings.traces_dir / f"{run_id}.jsonl"
@@ -315,7 +530,8 @@ def _sse(obj: dict) -> str:
 
 
 @app.get("/pdf/{slug}")
-async def pdf(slug: str):
+async def pdf(slug: str, request: Request):
+    _require_admin(request)
     book = state.toolkit.corpus.books.get(slug)
     if not book:
         raise HTTPException(404, "unknown book")

@@ -24,7 +24,12 @@ CITATION_RULES = (
 
 def system_prompt(toolkit: "Toolkit", web_search: bool = False) -> str:
     books = sorted(toolkit.corpus.books.values(), key=lambda b: b.title)
-    catalog_text = catalog(toolkit)
+    catalog_text = catalog(toolkit) or "(no books have been added yet)"
+    empty_note = (
+        "\nThe library is currently empty: there are no books, titles, passages or citations to report. "
+        "If asked what is available, say so plainly and do not invent placeholder titles.\n"
+        if not books else ""
+    )
     vector_note = (
         "" if toolkit.vectors is not None
         else "\nNote: the vector index is not built in this deployment, so semantic_search is unavailable and hybrid_search runs on keywords only.\n"
@@ -44,7 +49,7 @@ def system_prompt(toolkit: "Toolkit", web_search: bool = False) -> str:
 
 ## The library
 {catalog_text}
-
+{empty_note}
 ## Your tools
 - Keyword (keyword_search): exact terms, names, acronyms, "quoted phrases".
 - Vector (semantic_search): meaning and paraphrase; write the query as a full descriptive sentence.

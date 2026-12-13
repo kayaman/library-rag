@@ -23,8 +23,13 @@ class BookInfo:
 
 
 class Corpus:
-    def __init__(self, index_dir: Path = settings.index_dir):
+    def __init__(self, index_dir: Path = settings.index_dir, *, empty: bool = False):
         self.index_dir = index_dir
+        if empty:
+            self.books = {}
+            self.chunks = []
+            self.by_id = {}
+            return
         manifest = json.loads((index_dir / "manifest.json").read_text())
         self.books: dict[str, BookInfo] = {b["slug"]: BookInfo(**b) for b in manifest["books"]}
         self.chunks: list[Chunk] = []

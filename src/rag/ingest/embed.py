@@ -194,7 +194,8 @@ async def _embed_missing(chunks: list[Chunk], keys: list[str], cache: EmbeddingC
     return stats
 
 
-def embed_chunks(chunks: list[Chunk], out_dir: Path, log=print, on_progress=None) -> tuple[np.ndarray, dict]:
+def embed_chunks(chunks: list[Chunk], out_dir: Path, log=print, on_progress=None,
+                 cache_dir: Path | None = None) -> tuple[np.ndarray, dict]:
     """Vectors for all chunks (row-aligned) and stats: cached / embedded / tokens.
 
     `on_progress(done, total, tokens)` is called after each batch that had to be embedded.
@@ -202,6 +203,6 @@ def embed_chunks(chunks: list[Chunk], out_dir: Path, log=print, on_progress=None
     if not os.environ.get("VOYAGE_API_KEY"):
         raise RuntimeError("VOYAGE_API_KEY is not set (put it in .env). Skipping the vector index.")
     keys = [_key(c.embedding_text()) for c in chunks]
-    with EmbeddingCache(out_dir / "embedding_cache", settings.embedding_dim) as cache:
+    with EmbeddingCache(cache_dir or out_dir / "embedding_cache", settings.embedding_dim) as cache:
         stats = asyncio.run(_embed_missing(chunks, keys, cache, log, on_progress))
         return cache.get_many(keys), stats

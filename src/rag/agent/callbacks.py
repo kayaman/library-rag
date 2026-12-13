@@ -123,7 +123,8 @@ def _usage_dict(usage: Any) -> dict:
 
 
 def cost_usd(model: str, u: dict) -> float:
-    p = PRICES.get(model) or PRICES.get(settings.claude_model) or PRICES["claude-sonnet-5-5"]
+    base_model = model.removeprefix("us.").removeprefix("eu.")
+    p = PRICES.get(model) or PRICES.get(base_model) or PRICES.get(settings.model) or PRICES["claude-sonnet-5-5"]
     return (
         u["input_tokens"] * p["input"]
         + u["output_tokens"] * p["output"]

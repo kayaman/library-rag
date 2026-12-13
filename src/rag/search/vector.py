@@ -74,7 +74,7 @@ class VectorIndex:
             raise FileNotFoundError("No embeddings yet: run `uv run rag ingest` with VOYAGE_API_KEY set.")
         meta = json.loads(meta_path.read_text())
         raw = np.load(corpus.index_dir / "embeddings.npy")
-        if raw.shape[0] != len(corpus) or meta["chunk_ids"][: 3] != [c.id for c in corpus.chunks[:3]]:
+        if raw.shape[0] != len(corpus) or meta["chunk_ids"] != [c.id for c in corpus.chunks]:
             raise RuntimeError("embeddings.npy is out of sync with chunks.jsonl: re-run `uv run rag ingest`.")
         self.model = meta["model"]
         self.matrix = l2_normalize(raw.astype(np.float32))  # normalize once

@@ -13,6 +13,7 @@ plug-ins (see callbacks.py).
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import traceback
 import uuid
@@ -20,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import anthropic
+from jsonschema import Draft202012Validator
 
 from rag.agent.callbacks import CallbackManager, RunResult, ToolCall
 from rag.agent.prompts import system_prompt
@@ -30,6 +32,16 @@ from rag.store import to_jsonable
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 
+def make_client(provider: str | None = None):
+    provider = provider or settings.llm_provider
+    if provider == "bedrock":
+        from rag.agent.bedrock import BedrockClient
+        return BedrockClient()
+    if provider == "anthropic":
+        return anthropic.AsyncAnthropic()
+    raise ValueError(f"Unknown model provider {provider!r}")
+
+
 @dataclass
 class Conversation:
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
@@ -38,20 +50,22 @@ class Conversation:
     messages: list[dict[str, Any]] = field(default_factory=list)
     title: str = ""
     created: float = field(default_factory=time.time)
+    owner: str = ""
 
 
 class Agent:
     def __init__(self, toolkit: Toolkit, client: anthropic.AsyncAnthropic | None = None,
-                 model: str = settings.claude_model, effort: str = settings.effort,
+                 model: str | None = None, effort: str = settings.effort,
                  max_iterations: int = settings.max_agent_iterations, web_search: bool = settings.web_search,
                  *, tool_names: list[str] | None = None, system: str | None = None,
-                 output_format: dict | None = None, label: str = "assistant"):
+                 output_format: dict | None = None, label: str = "assistant", provider: str | None = None):
         """The chat agent by default. Research subagents pass `tool_names` (a subset
         of the toolkit, possibly empty), their own `system` prompt, and a JSON
         `output_format` (structured outputs) for their final answer."""
         self.toolkit = toolkit
-        self.client = client or anthropic.AsyncAnthropic()
-        self.model = model
+        self.provider = provider or settings.llm_provider
+        self.client = client or make_client(self.provider)
+        self.model = model or (settings.bedrock_model if self.provider == "bedrock" else settings.claude_model)
         self.effort = effort
         self.max_iterations = max_iterations
         self.web_search = web_search
@@ -94,6 +108,7 @@ class Agent:
     async def _loop(self, conv: Conversation, cb: CallbackManager, result: RunResult, reported: int = 0) -> None:
         force_answer = False
         json_retries = 0
+        structured_retries = 0
         iteration = 0
         while True:
             iteration += 1
@@ -109,7 +124,7 @@ class Agent:
             # previous call (the rest of the history was already shown).
             await cb.emit("on_llm_request", iteration, {
                 "params": self._settings(force_answer),
-                "system": self.system if iteration == 1 else None,
+                "system": self._system() if iteration == 1 else None,
                 "tools": self.tool_defs if iteration == 1 else None,
                 "earlier_messages": reported,
                 "new_messages": to_jsonable(conv.messages[reported:]),
@@ -139,6 +154,23 @@ class Agent:
                 result.answer = "".join(b.text for b in message.content if b.type == "text").strip()
                 if message.stop_reason == "refusal" and not result.answer:
                     result.answer = "The model declined to answer this request."
+                if self.provider == "bedrock" and self.output_format and message.stop_reason != "refusal":
+                    try:
+                        text = result.answer
+                        if text.startswith("```"):
+                            text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+                        value = json.loads(text)
+                        errors = list(Draft202012Validator(self.output_format["schema"]).iter_errors(value))
+                        if errors:
+                            raise ValueError(errors[0].message)
+                        result.answer = json.dumps(value, ensure_ascii=False)
+                    except (ValueError, IndexError) as e:
+                        structured_retries += 1
+                        if structured_retries > 2:
+                            raise RuntimeError(f"Model did not produce a valid structured response: {e}") from None
+                        conv.messages.append({"role": "user", "content": "Your last response did not match the required JSON schema. Return only a corrected JSON object."})
+                        force_answer = True
+                        continue
                 return
             if message.stop_reason == "max_tokens":
                 raise RuntimeError("A tool call was cut off by max_tokens; try a narrower question.")
@@ -150,6 +182,8 @@ class Agent:
 
     def _settings(self, force_answer: bool) -> dict[str, Any]:
         """Request parameters other than system/tools/messages."""
+        if self.provider == "bedrock":
+            return {"modelId": self.model, "inferenceConfig": {"maxTokens": settings.max_output_tokens, "temperature": 0.0}}
         params: dict[str, Any] = dict(
             model=self.model,
             max_tokens=32000,
@@ -163,7 +197,19 @@ class Agent:
             params["tool_choice"] = {"type": "none"}
         return params
 
+    def _system(self) -> str:
+        if self.provider == "bedrock" and self.output_format:
+            return (self.system + "\n\nYour final response must be a single valid JSON object, without Markdown, "
+                    "matching this JSON schema exactly: " + json.dumps(self.output_format["schema"], ensure_ascii=False))
+        return self.system
+
     async def _stream_turn(self, conv: Conversation, cb: CallbackManager, iteration: int, force_answer: bool):
+        if self.provider == "bedrock":
+            async def emit(hook, *args):
+                await cb.emit(hook, iteration, *args)
+            return await self.client.stream(model=self.model, system=self._system(), history=conv.messages,
+                                            tools=[] if force_answer else self.tool_defs,
+                                            max_tokens=settings.max_output_tokens, emit=emit, meta=self._turn_meta)
         params = {**self._settings(force_answer), "system": self.system, "messages": conv.messages}
         if self.tool_defs:  # a tool-less subagent (planner, writer) sends no tools at all
             params["tools"] = self.tool_defs

@@ -78,6 +78,11 @@ function bookSlugForTitle(title) {
 }
 const pdfHref = (slug, page) => `/pdf/${encodeURIComponent(slug)}#page=${page}`;
 
+function pdfLink(slug, page, label, attrs = {}) {
+  if (state.info?.admin) return h("a", { ...attrs, href: pdfHref(slug, page), target: "_blank", rel: "noopener" }, label);
+  return h("span", attrs, label);
+}
+
 // ---------------------------------------------------------------------------
 // Markdown with clickable citations
 // ---------------------------------------------------------------------------
@@ -97,7 +102,9 @@ function linkCitations(md) {
       const firstPage = parseInt(m[3], 10);
       const title = state.bookBySlug[slug]?.title || m[1];
       const short = title.length > 26 ? title.slice(0, 24).trimEnd() + "…" : title;
-      links.push(`<a class="cite" href="${pdfHref(slug, firstPage)}" target="_blank" rel="noopener" title="${esc(title)}, p. ${pages}">${esc(short)} · ${pages}</a>`);
+      links.push(state.info?.admin
+        ? `<a class="cite" href="${pdfHref(slug, firstPage)}" target="_blank" rel="noopener" title="${esc(title)}, p. ${pages}">${esc(short)} · ${pages}</a>`
+        : `<span class="cite" title="${esc(title)}, p. ${pages}">${esc(short)} · ${pages}</span>`);
     }
     return links.join("");
   });
@@ -170,7 +177,8 @@ function hitItem(hit, { scoreLabel, barPct, extra, rx }) {
     h("div", {},
       h("div", { class: "hit-head" },
         h("span", { class: "hit-book" }, hit.book_title),
-        h("a", { class: "hit-pages", href: pdfHref(hit.book, hit.page_start), target: "_blank", rel: "noopener", title: "Open the PDF at this page" }, `${pages} ↗`)),
+        pdfLink(hit.book, hit.page_start, state.info?.admin ? `${pages} ↗` : pages,
+          { class: "hit-pages", title: state.info?.admin ? "Open the PDF at this page" : `${hit.book_title}, ${pages}` })),
       h("div", { class: "hit-path" }, hit.section_path.join(" › ")),
       h("div", { class: "score" }, h("span", { class: "bar" }, h("i", { style: `width:${Math.max(3, Math.min(100, barPct))}%` })), scoreLabel, extra),
       snippet, more));
@@ -284,7 +292,7 @@ R.explore_concept = (d) => {
         h("div", { class: "side-label" }, "Coverage by book (indexed pages)"),
         h("ul", { class: "coverage" }, d.coverage.slice(0, 12).map((c) => h("li", {},
           h("div", { class: "row" },
-            h("a", { href: pdfHref(c.book, c.pages[0] || 1), target: "_blank", rel: "noopener" }, c.title),
+            pdfLink(c.book, c.pages[0] || 1, c.title),
             h("span", { class: "bar" }, h("i", { style: `width:${(c.n_pages / max) * 100}%` })),
             h("span", { class: "n" }, `${c.n_pages} pp`),
             c.sections.length ? h("span", { class: "sub" }, c.sections.slice(0, 2).map((x) => `§ ${x.path.split(" > ").slice(-1)[0]} (p. ${x.page})`).join(" · ")) : null))))),
@@ -638,7 +646,7 @@ class Turn {
       const items = sources.slice(0, 60).map((x) => x.url ? h("li", {},
         h("a", { href: x.url, target: "_blank", rel: "noopener noreferrer" }, x.book_title || hostOf(x.url)), ` — web, ${hostOf(x.url)}`,
         h("span", { class: "edge-label" }, `  via ${x.via.join(", ")}`)) : h("li", {},
-        h("a", { href: pdfHref(x.book, x.page_start), target: "_blank", rel: "noopener" }, `${x.book_title}, p. ${x.page_start}`),
+        pdfLink(x.book, x.page_start, `${x.book_title}, p. ${x.page_start}`),
         x.section ? ` — ${x.section.split(" > ").slice(-1)[0]}` : "",
         h("span", { class: "edge-label" }, `  via ${x.via.join(", ")}`)));
       foot.push(h("details", { class: "sources" }, h("summary", {}, `${sources.length} passages consulted`), h("ul", {}, items)));
@@ -1073,6 +1081,9 @@ const STEP_DETAIL = {
 class IngestCard {
   constructor(filename, size) {
     this.steps = {};
+    this.jobId = null;
+    this.lastSeq = 0;
+    this.terminal = false;
     this.status = h("span", { class: "pill" }, "uploading");
     this.list = h("ol", { class: "steps" });
     this.foot = h("div", { class: "ingest-foot", hidden: true });
@@ -1115,32 +1126,58 @@ class IngestCard {
   }
 
   fail(message) {
+    this.terminal = true;
     this.status.textContent = "failed"; this.status.className = "pill err";
     for (const s of Object.values(this.steps)) s.li.classList.remove("running");
     this.foot.hidden = false;
-    this.foot.replaceChildren(h("div", { class: "error-box" }, message));
+    this.foot.replaceChildren(...[h("div", { class: "error-box" }, message), this.jobId ?
+      h("button", { class: "btn btn-sm", type: "button", onclick: () => this.retry() }, "Retry") : null].filter(Boolean));
+  }
+
+  async retry() {
+    try {
+      const res = await fetch(`/api/jobs/${encodeURIComponent(this.jobId)}/retry`, { method: "POST" });
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.detail || `HTTP ${res.status}`);
+      this.terminal = false;
+      this.attach(this.jobId);
+    } catch (e) { this.fail(`Could not retry: ${e.message}`); }
   }
 
   async attach(jobId) {
-    this.status.textContent = "processing";
-    const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/events`);
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let i;
-      while ((i = buf.indexOf("\n\n")) >= 0) {
-        const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
-        for (const line of chunk.split("\n")) if (line.startsWith("data: ")) this.handle(JSON.parse(line.slice(6)));
+    this.jobId = jobId;
+    try {
+      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/events?after=${this.lastSeq}`);
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf("\n\n")) >= 0) {
+          const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+          for (const line of chunk.split("\n")) if (line.startsWith("data: ")) this.handle(JSON.parse(line.slice(6)));
+        }
       }
+    } catch {
+      if (!this.terminal) this.status.textContent = "reconnecting";
     }
+    if (!this.terminal) setTimeout(() => this.attach(jobId), 2000);
   }
 
   handle(ev) {
-    if (ev.type === "step") {
+    if (ev.seq) this.lastSeq = ev.seq;
+    if (ev.type === "retry") {
+      this.terminal = false; this.steps = {}; this.list.replaceChildren(); this.foot.hidden = true;
+      this.status.textContent = "queued"; this.status.className = "pill";
+    } else if (ev.type === "queued" || ev.type === "recovered") {
+      this.status.textContent = "queued";
+    } else if (ev.type === "started") {
+      this.status.textContent = "processing";
+    } else if (ev.type === "step") {
       const s = this.step(ev.step);
       if (ev.title) s.title.textContent = ev.title;
       s.li.className = `step ${ev.status === "running" ? "fam-llm running" : ev.status === "error" ? "fam-err" : ev.status === "skipped" ? "fam-skip" : "fam-ok"}`;
@@ -1157,6 +1194,7 @@ class IngestCard {
     } else if (ev.type === "log") {
       this.step(ev.step).logs.append(h("div", {}, ev.message));
     } else if (ev.type === "done") {
+      this.terminal = true;
       this.status.textContent = "ready"; this.status.className = "pill ok";
       this.foot.hidden = false;
       const title = ev.book?.title || "this book";
@@ -1175,11 +1213,30 @@ class IngestCard {
   }
 }
 
-function uploadBook(file) {
+async function ensureAdmin() {
+  if (state.info?.admin) return true;
+  const token = window.prompt("Administrator token required to add a book:");
+  if (!token) return false;
+  try {
+    const res = await fetch("/api/admin/session", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token }),
+    });
+    if (!res.ok) return false;
+    await refreshInfo();
+    return !!state.info?.admin;
+  } catch { return false; }
+}
+
+async function uploadBook(file) {
   if (!file) return;
   if (!/\.pdf$/i.test(file.name) && file.type !== "application/pdf") {
     const card = new IngestCard(file.name, file.size);
     card.fail("Only PDF files can be added.");
+    return;
+  }
+  if (!await ensureAdmin()) {
+    const card = new IngestCard(file.name, file.size);
+    card.fail("Administrator access is required to add a book.");
     return;
   }
   const card = new IngestCard(file.name, file.size);
@@ -1198,7 +1255,9 @@ function uploadBook(file) {
 }
 
 const bookInput = $("#book-file");
-$("#add-book").addEventListener("click", () => bookInput.click());
+$("#add-book").addEventListener("click", async () => {
+  if (await ensureAdmin()) bookInput.click();
+});
 bookInput.addEventListener("change", () => { uploadBook(bookInput.files[0]); bookInput.value = ""; });
 let dragDepth = 0;
 window.addEventListener("dragenter", (e) => { if ([...(e.dataTransfer?.types || [])].includes("Files")) { dragDepth++; document.body.classList.add("dropping"); } });
@@ -1418,7 +1477,7 @@ async function boot() {
   $("#examples").replaceChildren(...EXAMPLES.map(([q, tag]) => h("button", { class: "example", type: "button", onclick: () => { input.value = q; autosize(); $("#composer").requestSubmit(); } }, q, h("small", {}, tag))));
 
   const problems = [];
-  if (!info.anthropic_key) problems.push("ANTHROPIC_API_KEY is not set: add it to .env and restart.");
+  if (info.provider === "anthropic" && !info.anthropic_key) problems.push("ANTHROPIC_API_KEY is not set: add it to .env and restart.");
   if (!st.vector_index) problems.push(info.voyage_key ? "Vector index not built yet: run `uv run rag ingest`." : "VOYAGE_API_KEY is not set, so vector search is off (keyword, graph and filesystem search still work).");
   if (problems.length) {
     $("#banner").hidden = false;
@@ -1427,9 +1486,14 @@ async function boot() {
   const convs = await loadConversations();
   const last = store.get("rag.conversation");
   if (last && convs.some((c) => c.id === last)) await openConversation(last);
-  // A book still being added (e.g. the page was reloaded mid-run): show its progress again.
-  const running = (await (await fetch("/api/jobs")).json()).find((j) => j.status === "running" || j.status === "queued");
-  if (running) new IngestCard(running.filename, running.size).attach(running.id);
+  // Replay recent jobs, including those recovered after a server restart.
+  if (info.admin) {
+    const jobsResponse = await fetch("/api/jobs");
+    if (jobsResponse.ok) {
+      const jobs = await jobsResponse.json();
+      for (const job of jobs.slice(0, 20).reverse()) new IngestCard(job.filename, job.size).attach(job.id);
+    }
+  }
   input.focus();
 }
 

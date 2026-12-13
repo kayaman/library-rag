@@ -43,9 +43,9 @@ def main() -> None:
     setup_logging("warning" if args.cmd in ("ask", "research") and "RAG_LOG_LEVEL" not in os.environ else None)
 
     if args.cmd == "ingest":
-        from rag.ingest.pipeline import run
+        from rag.ingest.generations import build_and_publish
 
-        run(embed=not args.no_embed)
+        build_and_publish(embed=not args.no_embed)
     elif args.cmd == "serve":
         import uvicorn
 

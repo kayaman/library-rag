@@ -20,8 +20,6 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Callable
 
-import anthropic
-
 from rag.agent.callbacks import AgentCallback, CallbackManager, RunResult, _usage_dict, cost_usd
 from rag.agent.loop import Agent, Conversation
 from rag.agent.tools import Toolkit
@@ -71,7 +69,7 @@ class Team:
     web: bool
     effort: str
     research_id: str
-    client: anthropic.AsyncAnthropic
+    client: object
     make_callbacks: Callable[[dict, str], CallbackManager]
     runs: list[dict] = field(default_factory=list)  # every subagent run: scope + outcome (for the summary)
 
@@ -138,7 +136,7 @@ class Planner(Role):
         if event.type == "research.requested":
             result, scope = await self.run_subagent(
                 task="plan", round_=1, prompt=f"Question: {self.team.question}", system=planner_system(self.team.toolkit, self.team.web),
-                tools=[], model=settings.claude_model, effort=self.team.effort, output_format=plan_schema(self.team.web), max_iterations=2)
+                tools=[], model=settings.model, effort=self.team.effort, output_format=plan_schema(self.team.web), max_iterations=2)
             plan = parse_json(result.answer)
             subs = [s for s in plan.get("sub_questions", []) if s.get("question")][:5]
             if not subs:
@@ -281,7 +279,7 @@ class Writer(Role):
             prompt += ["", "Write the answer."]
         result, scope = await self.run_subagent(
             task=f"draft{round_}", round_=round_, prompt="\n".join(prompt), system=writer_system(self.team.toolkit),
-            tools=[], model=settings.claude_model, effort=self.team.effort, output_format=None, max_iterations=2)
+            tools=[], model=settings.model, effort=self.team.effort, output_format=None, max_iterations=2)
         self.drafts[round_] = result.answer
         await self.publish("draft.ready", {"answer": result.answer, "run": scope["run"],
                                            "findings_used": list(self.results)}, cause, round_)
