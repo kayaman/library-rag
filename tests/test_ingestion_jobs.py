@@ -57,6 +57,16 @@ def test_empty_library_can_start_and_first_upload_is_searchable(isolated):
         assert job.book["title"] == "Saga Guide"
         assert server.state.toolkit.keyword_search("saga").sources
         assert client.get(f"/pdf/{job.book['slug']}").content == data
+        detail = client.get(f"/api/books/{job.book['slug']}")
+        assert detail.status_code == 200
+        body = detail.json()
+        assert body["title"] == "Saga Guide" and body["chunk_count"] >= 1
+        assert body["chapter_list"] and body["chapter_list"][0]["page_start"] == 1
+        page = client.get(f"/api/books/{job.book['slug']}/pages/1")
+        assert page.status_code == 200
+        assert page.json()["passages"] and "saga" in page.json()["passages"][0]["text"]
+        assert client.get("/api/books/no-such-book").status_code == 404
+        assert client.get(f"/api/books/{job.book['slug']}/pages/99").json()["passages"] == []
         assert client.post("/api/books?filename=duplicate.pdf", content=data).status_code == 409
         events = client.get(f"/api/jobs/{job.id}/events").text
         assert '"type": "done"' in events
@@ -132,6 +142,9 @@ def test_public_mode_isolates_conversations_and_protects_admin_routes(isolated, 
 
         as_visitor("b" * 32)
         assert client.get(f"/pdf/{job.book['slug']}").status_code == 401
+        # ...but the cited passage itself is public, so citations are never dead ends.
+        cited = client.get(f"/api/books/{job.book['slug']}/pages/1")
+        assert cited.status_code == 200 and cited.json()["passages"]
         assert client.get("/api/jobs").status_code == 401
         assert client.get("/api/traces").status_code == 401
 

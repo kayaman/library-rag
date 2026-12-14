@@ -48,7 +48,11 @@ class Message:
     usage: Usage
 
 
-def _messages(history: list[dict]) -> list[dict]:
+def _messages(history: list[dict], *, strip_tools: bool = False) -> list[dict]:
+    """Convert our message format to Converse format. With `strip_tools` (a forced
+    final answer with no tools offered), tool calls/results flatten to plain text:
+    Bedrock rejects toolResult blocks when no toolConfig is present, and an empty
+    toolConfig.tools list is invalid too, so the findings travel as text instead."""
     out: list[dict] = []
     for msg in history:
         role = "assistant" if msg["role"] == "assistant" else "user"
@@ -62,11 +66,15 @@ def _messages(history: list[dict]) -> list[dict]:
                 if typ == "text":
                     blocks.append({"text": block.get("text", "")})
                 elif typ == "tool_use":
-                    blocks.append({"toolUse": {"toolUseId": block["id"], "name": block["name"], "input": block["input"]}})
+                    if not strip_tools:
+                        blocks.append({"toolUse": {"toolUseId": block["id"], "name": block["name"], "input": block["input"]}})
                 elif typ == "tool_result":
-                    blocks.append({"toolResult": {"toolUseId": block["tool_use_id"],
-                                                  "content": [{"text": str(block.get("content", ""))}],
-                                                  "status": "error" if block.get("is_error") else "success"}})
+                    if strip_tools:
+                        blocks.append({"text": str(block.get("content", ""))})
+                    else:
+                        blocks.append({"toolResult": {"toolUseId": block["tool_use_id"],
+                                                      "content": [{"text": str(block.get("content", ""))}],
+                                                      "status": "error" if block.get("is_error") else "success"}})
                 # Provider-specific thinking blocks from old saved chats are not
                 # portable to a different model and are deliberately omitted.
         if not blocks:
@@ -102,7 +110,7 @@ class BedrockClient:
 
     async def stream(self, *, model: str, system: str, history: list[dict], tools: list[dict],
                      max_tokens: int, emit, meta: dict) -> Message:
-        request = {"modelId": model, "messages": _messages(history), "system": [{"text": system}],
+        request = {"modelId": model, "messages": _messages(history, strip_tools=not tools), "system": [{"text": system}],
                    "inferenceConfig": {"maxTokens": max_tokens, "temperature": 0.0}}
         if tools:
             request["toolConfig"] = {"tools": _tools(tools)}

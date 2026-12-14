@@ -34,6 +34,7 @@ from rag.research.prompts import (
     review_schema,
     specialist_system,
     specialists_for,
+    tools_for_specialist,
     writer_system,
 )
 
@@ -71,6 +72,7 @@ class Team:
     research_id: str
     client: object
     make_callbacks: Callable[[dict, str], CallbackManager]
+    oreilly: bool = True  # suggest O'Reilly titles (planner adds a librarian sub-question; see prompts.py)
     runs: list[dict] = field(default_factory=list)  # every subagent run: scope + outcome (for the summary)
 
 
@@ -105,7 +107,8 @@ class Role:
         """One LLM subagent run, on the chat's own loop, with a scoped callback stack."""
         scope = {"agent": self.name, "task": task, "round": round_, "run": f"{self.name}.{task}.{uuid.uuid4().hex[:4]}"}
         agent = Agent(self.team.toolkit, client=self.team.client, model=model, effort=effort, max_iterations=max_iterations,
-                      web_search=self.team.web, tool_names=tools, system=system, output_format=output_format, label=self.name)
+                      web_search=self.team.web, oreilly_titles=any(t.endswith("search_oreilly_content") for t in tools),
+                      tool_names=tools, system=system, output_format=output_format, label=self.name)
         callbacks = self.team.make_callbacks(scope, self.name)
         if take_slot:
             async with self.team.bus.slot():
@@ -135,7 +138,7 @@ class Planner(Role):
     async def handle(self, event):
         if event.type == "research.requested":
             result, scope = await self.run_subagent(
-                task="plan", round_=1, prompt=f"Question: {self.team.question}", system=planner_system(self.team.toolkit, self.team.web),
+                task="plan", round_=1, prompt=f"Question: {self.team.question}", system=planner_system(self.team.toolkit, self.team.web, oreilly=self.team.oreilly),
                 tools=[], model=settings.model, effort=self.team.effort, output_format=plan_schema(self.team.web), max_iterations=2)
             plan = parse_json(result.answer)
             subs = [s for s in plan.get("sub_questions", []) if s.get("question")][:5]
@@ -186,7 +189,8 @@ class Specialist(Role):
                     task=q["id"], round_=event.round, take_slot=False,
                     prompt=(f"Original question: {self.team.question}\n\nYour sub-question ({q['id']}): {q['question']}\n"
                             f"Why it matters: {q.get('why') or '-'}"),
-                    system=specialist_system(self.team.toolkit, self.name), tools=SPECIALISTS[self.name]["tools"],
+                    system=specialist_system(self.team.toolkit, self.name, oreilly=self.team.oreilly),
+                    tools=tools_for_specialist(self.name, self.team.toolkit, oreilly=self.team.oreilly),
                     model=settings.research_worker_model, effort=settings.research_worker_effort,
                     output_format=FINDINGS_SCHEMA, max_iterations=8)
                 report = parse_json(result.answer)
@@ -278,7 +282,7 @@ class Writer(Role):
         else:
             prompt += ["", "Write the answer."]
         result, scope = await self.run_subagent(
-            task=f"draft{round_}", round_=round_, prompt="\n".join(prompt), system=writer_system(self.team.toolkit),
+            task=f"draft{round_}", round_=round_, prompt="\n".join(prompt), system=writer_system(self.team.toolkit, oreilly=self.team.oreilly),
             tools=[], model=settings.model, effort=self.team.effort, output_format=None, max_iterations=2)
         self.drafts[round_] = result.answer
         await self.publish("draft.ready", {"answer": result.answer, "run": scope["run"],
@@ -317,7 +321,7 @@ class Critic(Role):
         prompt = (f"Original question: {self.team.question}\n\nRound {r} of at most {self.team.ledger.max_rounds}.\n\n"
                   f"## Draft answer\n{event.data['answer']}")
         result, scope = await self.run_subagent(
-            task=f"review{r}", round_=r, prompt=prompt, system=critic_system(self.team.toolkit, self.team.ledger.min_score, self.team.web),
+            task=f"review{r}", round_=r, prompt=prompt, system=critic_system(self.team.toolkit, self.team.ledger.min_score, self.team.web, oreilly=self.team.oreilly),
             tools=["keyword_search", "read_file"], model=settings.research_worker_model, effort=settings.research_critic_effort,
             output_format=review_schema(self.team.web), max_iterations=6)
         review = parse_json(result.answer)

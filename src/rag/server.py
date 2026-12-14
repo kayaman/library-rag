@@ -22,6 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from rag import external_mcp
 from rag.agent.callbacks import StreamingCallback
 from rag.agent.loop import Agent, Conversation
 from rag.agent.runner import default_callbacks
@@ -184,6 +185,8 @@ app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
 
 @app.get("/")
+@app.get("/library")
+@app.get("/settings")
 async def index():
     return FileResponse(WEB_DIR / "index.html")
 
@@ -221,6 +224,131 @@ def _reload_toolkit(log) -> dict:
     return {"books": st["books"], "chunks": st["chunks"], "bm25_vocabulary": st["bm25_vocabulary"],
             "vectors": st["vector_index"]["shape"] if st["vector_index"] else None,
             "concepts": st["graph"]["concepts"], "edges": st["graph"]["edges"]}
+
+
+async def _reload_toolkit_now() -> None:
+    """Swap in a fresh toolkit after an MCP-settings change (tools offered to chat change)."""
+    try:
+        await asyncio.to_thread(_reload_toolkit, log.info)
+    except Exception:
+        log.exception("reloading toolkit after MCP settings change failed")
+
+
+class McpServerCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    url: str = Field(min_length=1, max_length=2000)
+    transport: Literal["http", "sse"] = "http"
+    token: str | None = ""
+    enabled: bool = True
+
+
+class McpServerUpdate(BaseModel):
+    name: str | None = None
+    url: str | None = None
+    transport: Literal["http", "sse"] | None = None
+    token: str | None = None  # None keeps the stored token; "" clears it
+    enabled: bool | None = None
+
+
+class McpTestRequest(BaseModel):
+    id: str | None = None  # when set, missing fields fall back to the stored server
+    url: str | None = None
+    transport: Literal["http", "sse"] | None = None
+    token: str | None = None  # None + id reuses the stored token; "" means no token
+
+
+@app.get("/api/mcp-servers")
+async def list_mcp_servers(request: Request):
+    _require_admin(request)
+    return [external_mcp.public_view(s) for s in external_mcp.load_servers()]
+
+
+@app.post("/api/mcp-servers", status_code=201)
+async def create_mcp_server(req: McpServerCreate, request: Request):
+    _require_admin(request)
+    try:
+        entry = await asyncio.to_thread(external_mcp.add_server, req.name, req.url, req.transport, req.token or "", req.enabled)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
+    await _reload_toolkit_now()
+    return external_mcp.public_view(entry)
+
+
+@app.put("/api/mcp-servers/{server_id}")
+async def update_mcp_server(server_id: str, req: McpServerUpdate, request: Request):
+    _require_admin(request)
+    try:
+        entry = await asyncio.to_thread(external_mcp.update_server, server_id, req.model_dump())
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
+    if entry is None:
+        raise HTTPException(404, "no such MCP server")
+    await _reload_toolkit_now()
+    return external_mcp.public_view(entry)
+
+
+@app.delete("/api/mcp-servers/{server_id}")
+async def delete_mcp_server(server_id: str, request: Request):
+    _require_admin(request)
+    if not await asyncio.to_thread(external_mcp.delete_server, server_id):
+        raise HTTPException(404, "no such MCP server")
+    await _reload_toolkit_now()
+    return {"ok": True}
+
+
+@app.post("/api/mcp-servers/test")
+async def test_mcp_server(req: McpTestRequest, request: Request):
+    """Connect to a server (form values, or the stored config when `id` is given), list its tools.
+
+    Always 200 with an `ok` flag: a failed connection is a result to show, not an API error.
+    A successful test against a stored server caches its tools for the chat toolkit.
+    """
+    _require_admin(request)
+    stored = external_mcp.get_server(req.id) if req.id else None
+    if req.id and stored is None:
+        raise HTTPException(404, "no such MCP server")
+    url = req.url or (stored or {}).get("url")
+    if not url:
+        raise HTTPException(422, "a URL is required")
+    try:
+        url = external_mcp.validate_url(url)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
+    config = {
+        "url": url,
+        "transport": req.transport or (stored or {}).get("transport", "http"),
+        "token": req.token if req.token is not None else ((stored or {}).get("token", "") if stored else ""),
+    }
+    result = await external_mcp.test_connection(config)
+    if stored:
+        await asyncio.to_thread(external_mcp.record_test_result, stored["id"], result)
+        if result["ok"]:
+            await _reload_toolkit_now()
+    return result
+
+
+class OreillySuggestionsRequest(BaseModel):
+    query: str = Field(min_length=2, max_length=500)
+    n_items: int = Field(default=5, ge=1, le=10)
+
+
+@app.post("/api/oreilly-suggestions")
+async def oreilly_suggestions(req: OreillySuggestionsRequest, request: Request):
+    """Titles on a subject from the configured O'Reilly MCP server (for the per-answer panel)."""
+    if not _is_admin(request):
+        if not _rate_allow(request, "oreilly-minute", settings.chat_requests_per_minute, 60):
+            raise _too_many("too many title lookups; wait a minute and try again")
+        if not _rate_allow(request, "oreilly-day", settings.chat_requests_per_day, 86400):
+            raise _too_many("daily title-lookup limit reached")
+    entry = external_mcp.find_oreilly_search_server()
+    if entry is None:
+        raise HTTPException(404, "O'Reilly search is not configured (Settings → MCP servers, then Test)")
+    try:
+        text = await external_mcp.call_mcp_tool(entry, "search_oreilly_content",
+                                                {"query": req.query, "n_items": req.n_items})
+    except Exception as e:
+        raise HTTPException(502, f"O'Reilly search failed: {external_mcp._error_text(e)}") from None
+    return {"query": req.query, "titles": external_mcp.parse_oreilly_results(text)}
 
 
 @app.post("/api/books", status_code=202)
@@ -329,6 +457,58 @@ async def info(request: Request):
     }
 
 
+@app.get("/api/books/{slug}")
+async def book_detail(slug: str):
+    """One book with its chapter outline (public: metadata and structure, never the PDF)."""
+    corpus = state.toolkit.corpus
+    book = corpus.books.get(slug)
+    if book is None:
+        raise HTTPException(404, "no such book")
+    rows = corpus.book_rows.get(slug, [])
+    chapters: dict[int, dict] = {}
+    for row in rows:
+        chunk = corpus.chunks[row]
+        entry = chapters.setdefault(chunk.unit, {
+            "title": chunk.chapter, "page_start": chunk.page_start, "page_end": chunk.page_end,
+            "sections": [],
+        })
+        entry["page_end"] = max(entry["page_end"], chunk.page_end)
+        entry["page_start"] = min(entry["page_start"], chunk.page_start)
+        leaf = chunk.section_path[-1] if chunk.section_path else chunk.chapter
+        if leaf not in entry["sections"]:
+            entry["sections"].append(leaf)
+    return {
+        "slug": book.slug, "title": book.title, "pages": book.page_count,
+        "chapters": book.chapters, "chunk_count": len(rows),
+        "chapter_list": [chapters[k] for k in sorted(chapters)],
+    }
+
+
+@app.get("/api/books/{slug}/pages/{page}")
+async def book_page(slug: str, page: int):
+    """Indexed passages on one printed/PDF page — what a citation chip opens."""
+    corpus = state.toolkit.corpus
+    book = corpus.books.get(slug)
+    if book is None:
+        raise HTTPException(404, "no such book")
+    if page < 1:
+        raise HTTPException(422, "page must be positive")
+    passages = []
+    for row in corpus.book_rows.get(slug, []):
+        chunk = corpus.chunks[row]
+        if chunk.page_start <= page <= chunk.page_end:
+            passages.append({
+                "chunk_id": chunk.id, "chapter": chunk.chapter,
+                "section_path": chunk.section_path,
+                "page_start": chunk.page_start, "page_end": chunk.page_end,
+                "printed_start": chunk.printed_start, "printed_end": chunk.printed_end,
+                "text": chunk.text,
+            })
+        if len(passages) >= 24:
+            break
+    return {"slug": slug, "title": book.title, "page": page, "passages": passages}
+
+
 @app.get("/api/conversations")
 async def list_conversations(request: Request):
     convs = [c for c in state.conversations.values() if _owns(request, c)]
@@ -362,6 +542,7 @@ class ChatRequest(BaseModel):
     conversation_id: str | None = None
     effort: str | None = None
     web: bool | None = None  # allow web search for this question (default: RAG_WEB_SEARCH)
+    oreilly: bool | None = None  # suggest O'Reilly titles for the subject (default: on when configured)
     mode: Literal["chat", "research"] = "chat"  # research: the choreographed team of subagents
 
 
@@ -408,12 +589,13 @@ async def chat(req: ChatRequest, request: Request):
                 if req.mode == "research":
                     root = StreamingCallback(queue, sink=sink)
                     session = ResearchSession(
-                        toolkit, web=web, effort=effort, emit=root.emit,
+                        toolkit, web=web, oreilly=True if req.oreilly is None else req.oreilly, effort=effort, emit=root.emit,
                         scoped_emitters=lambda scope: [StreamingCallback(queue, sink=sink, scope=scope, t0=root.t0)])
                     await session.run(conv, req.message)
                 else:
                     streaming = StreamingCallback(queue, sink=sink)
-                    await Agent(toolkit, effort=effort, web_search=web).run(conv, req.message, default_callbacks(streaming))
+                    await Agent(toolkit, effort=effort, web_search=web,
+                                oreilly_titles=True if req.oreilly is None else req.oreilly).run(conv, req.message, default_callbacks(streaming))
             finally:
                 # Saved even if the browser went away; a cancelled run was already rolled back.
                 try:

@@ -598,7 +598,7 @@ def test_agent_subset_tools_and_structured_output_params():
     from rag.agent.loop import Agent
     from rag.agent.tools import Tool, _schema
 
-    tk = SimpleNamespace(definitions=lambda web=True: [{"name": n} for n in ("keyword_search", "read_file", "web_search")],
+    tk = SimpleNamespace(definitions=lambda web=True, oreilly=True: [{"name": n} for n in ("keyword_search", "read_file", "web_search")],
                          corpus=SimpleNamespace(books={}), vectors=None)
     fmt = {"type": "json_schema", "schema": _schema({"x": {"type": "string"}}, ["x"])}
     a = Agent(tk, client=object(), tool_names=["read_file"], system="sys", output_format=fmt, effort="low", provider="anthropic")

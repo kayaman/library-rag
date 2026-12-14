@@ -42,13 +42,14 @@ Emit = Callable[[str, dict], Awaitable[None]]
 
 
 class ResearchSession:
-    def __init__(self, toolkit: Toolkit, *, web: bool = settings.web_search, effort: str = settings.effort,
+    def __init__(self, toolkit: Toolkit, *, web: bool = settings.web_search, oreilly: bool = True, effort: str = settings.effort,
                  client: Any | None = None, emit: Emit | None = None,
                  scoped_emitters: Callable[[dict], list[AgentCallback]] | None = None,
                  budget_usd: float | None = None, max_rounds: int | None = None, min_score: int | None = None,
                  concurrency: int | None = None):
         self.toolkit = toolkit
         self.web = web
+        self.oreilly = oreilly
         self.effort = effort
         self.client = client or make_client()
         self.emit = emit
@@ -76,7 +77,7 @@ class ResearchSession:
                 *self.scoped_emitters(scope),
             ])
 
-        team = Team(self.toolkit, bus, ledger, question, self.web, self.effort, rid, self.client, make_callbacks)
+        team = Team(self.toolkit, bus, ledger, question, self.web, self.effort, rid, self.client, make_callbacks, oreilly=self.oreilly)
         for role in (Planner(team), *(Specialist(team, s) for s in specialists_for(self.web)), Writer(team), Critic(team)):
             bus.subscribe(role)
         return team
@@ -86,7 +87,7 @@ class ResearchSession:
         t0 = time.time()
         config = {"mode": "research", "model": settings.model, "worker_model": settings.research_worker_model,
                   "effort": self.effort, "worker_effort": settings.research_worker_effort,
-                  "critic_effort": settings.research_critic_effort, "web_search": self.web,
+                  "critic_effort": settings.research_critic_effort, "web_search": self.web, "oreilly_titles": self.oreilly,
                   "specialists": specialists_for(self.web), **self.limits}
         trace = TraceFile(settings.traces_dir / f"{rid}.jsonl", t0)
         trace.write("run_start", run_id=rid, question=question, config=config, started_at=t0)

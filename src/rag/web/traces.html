@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Trace browser · Library RAG</title>
+  <title>Trace browser · Library</title>
+  <script src="/static/theme.js"></script>
   <link rel="stylesheet" href="/static/styles.css">
   <style>
     .tr-app { display: grid; grid-template-columns: minmax(300px, 420px) 1fr; height: 100vh; }
@@ -40,6 +41,10 @@
     .ev-tool_call .tr-ev, .ev-tool_result .tr-ev { color: var(--f-structure); }
     .ev-error .tr-ev { color: var(--danger); }
     .tr-empty { color: var(--text-3); padding: var(--s6); text-align: center; }
+    .tr-status { padding: 0 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); }
+    .tr-status.error, .tr-status.incomplete { background: var(--danger-soft); }
+    .tr-runs button { min-height: 44px; }
+    .tr-runs button:focus-visible, .tr-events details > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
     @media (max-width: 760px) { .tr-app { grid-template-columns: 1fr; height: auto; } .tr-list { max-height: 45vh; } }
   </style>
 </head>
@@ -54,7 +59,7 @@
       <ul class="tr-runs" id="tr-runs"><li class="tr-empty">Loading…</li></ul>
     </aside>
     <main class="tr-detail" id="tr-detail">
-      <div class="tr-empty">Pick a run on the left to see every event it recorded: each Claude request and response, each tool call with its lifecycle, timings and errors.</div>
+      <div class="tr-empty">Pick a run on the left to see every event it recorded: each model request and response, each tool call with its lifecycle, timings and errors.</div>
     </main>
   </div>
   <script type="module" src="/static/traces.js"></script>

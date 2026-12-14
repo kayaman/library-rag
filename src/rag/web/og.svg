@@ -1,0 +1,164 @@
+<!--
+  Open Graph card (1200x630). Palette and type mirror styles.css (dark tokens):
+  deep-green ground, cream paper text, mint accent, one hue per search family.
+  Regenerate the PNG after editing:
+    rsvg-convert -w 1200 -h 630 src/rag/web/og.svg -o src/rag/web/og.png
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1c3e33"/>
+      <stop offset="0.55" stop-color="#143129"/>
+      <stop offset="1" stop-color="#0b1f19"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#7cc4ad" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#7cc4ad" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="soft" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="7"/>
+    </filter>
+    <path id="spark" d="M0 -15 L4 -4 L15 0 L4 4 L0 15 L-4 4 L-15 0 L-4 -4 Z"/>
+    <path id="book" d="M2 4.5A1.5 1.5 0 0 1 3.5 3H11v18H3.5A1.5 1.5 0 0 1 2 19.5zM22 4.5A1.5 1.5 0 0 0 20.5 3H13v18h7.5a1.5 1.5 0 0 0 1.5-1.5zM12 5.5v13"
+          fill="none" stroke="#0b1f19" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+  </defs>
+
+  <!-- ground -->
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <ellipse cx="980" cy="70" rx="540" ry="360" fill="url(#glow)"/>
+  <ellipse cx="60" cy="620" rx="420" ry="260" fill="url(#glow)" opacity="0.5"/>
+
+  <!-- concept-graph constellation, top right -->
+  <g stroke="#9fc9b8" stroke-width="1.6" opacity="0.5">
+    <line x1="1002" y1="54" x2="1058" y2="32"/>
+    <line x1="1058" y1="32" x2="1098" y2="72"/>
+    <line x1="1002" y1="54" x2="1098" y2="72"/>
+    <line x1="1002" y1="54" x2="1046" y2="88"/>
+  </g>
+  <circle cx="1002" cy="54" r="5" fill="#7cc4ad"/>
+  <circle cx="1058" cy="32" r="4" fill="#f08ab8"/>
+  <circle cx="1098" cy="72" r="5" fill="#6dcbd3"/>
+  <circle cx="1046" cy="88" r="3.5" fill="#e9a84a"/>
+
+  <!-- brand row -->
+  <rect x="72" y="54" width="52" height="52" rx="14" fill="#7cc4ad"/>
+  <g transform="translate(85,66) scale(1.13)"><use href="#book"/></g>
+  <text x="140" y="88" font-family="JetBrains Mono, ui-monospace, monospace" font-size="20" letter-spacing="1" fill="#8fb3a4">rag.ai-assisted.dev</text>
+
+  <!-- eyebrow -->
+  <rect x="72" y="184" width="38" height="4" rx="2" fill="#7cc4ad"/>
+  <text x="128" y="194" font-family="Montserrat, Noto Sans, sans-serif" font-weight="700" font-size="20" letter-spacing="5" fill="#7cc4ad">A LIBRARY YOU CAN ASK</text>
+
+  <!-- headline -->
+  <text x="70" y="282" font-family="Noto Serif, Georgia, serif" font-weight="700" font-size="76" fill="#f4efe2">Ask the books.</text>
+  <text x="70" y="360" font-family="Noto Serif, Georgia, serif" font-weight="700" font-style="italic" font-size="68" fill="#7cc4ad">Every claim cited.</text>
+
+  <!-- subhead -->
+  <text x="72" y="428" font-family="Noto Sans, sans-serif" font-size="25" fill="#d5e2d9">
+    <tspan x="72" dy="0">Answers come only from the books on the shelf —</tspan>
+    <tspan x="72" dy="37">and every claim points to the exact passage.</tspan>
+  </text>
+
+  <!-- search families -->
+  <g font-family="Montserrat, Noto Sans, sans-serif" font-weight="600" font-size="19" fill="#e9e4d3">
+    <circle cx="80" cy="532" r="6" fill="#e9a84a"/><text x="97" y="539">Keyword</text>
+    <circle cx="198" cy="532" r="6" fill="#b5a1f0"/><text x="215" y="539">Vector</text>
+    <circle cx="304" cy="532" r="6" fill="#6dcbd3"/><text x="321" y="539">Hybrid</text>
+    <circle cx="410" cy="532" r="6" fill="#94cf7f"/><text x="427" y="539">Graph</text>
+    <circle cx="504" cy="532" r="6" fill="#8db3ef"/><text x="521" y="539">Structure</text>
+    <circle cx="645" cy="532" r="6" fill="#f08ab8"/><text x="662" y="539">Web</text>
+  </g>
+
+  <!-- shelf scene (shifted right to clear the headline) -->
+  <g transform="translate(36,0)">
+    <ellipse cx="906" cy="484" rx="222" ry="12" fill="#000000" opacity="0.35" filter="url(#soft)"/>
+    <rect x="700" y="452" width="412" height="17" rx="5" fill="#33544a"/>
+    <rect x="700" y="452" width="412" height="5" rx="2" fill="#52796a"/>
+
+    <!-- books on the shelf (baseline y=452) -->
+    <g>
+      <!-- leaning book -->
+      <g transform="rotate(-8 744 452)">
+        <rect x="718" y="214" width="52" height="238" rx="7" fill="#2f5d50"/>
+        <rect x="724" y="214" width="4" height="238" fill="#ffffff" opacity="0.14"/>
+        <rect x="732" y="234" width="24" height="52" rx="4" fill="#f4efe2" opacity="0.95"/>
+        <rect x="736" y="248" width="16" height="5" rx="2.5" fill="#33544a" opacity="0.6"/>
+        <rect x="736" y="260" width="16" height="5" rx="2.5" fill="#33544a" opacity="0.45"/>
+        <rect x="730" y="412" width="28" height="5" rx="2.5" fill="#ffffff" opacity="0.3"/>
+        <rect x="730" y="424" width="28" height="5" rx="2.5" fill="#ffffff" opacity="0.3"/>
+      </g>
+      <!-- amber / keyword -->
+      <rect x="778" y="204" width="50" height="248" rx="7" fill="#cf8a26"/>
+      <rect x="785" y="204" width="4" height="248" fill="#ffffff" opacity="0.16"/>
+      <rect x="790" y="224" width="26" height="54" rx="4" fill="#f4efe2" opacity="0.95"/>
+      <rect x="795" y="239" width="16" height="5" rx="2.5" fill="#7a5410" opacity="0.65"/>
+      <rect x="795" y="251" width="16" height="5" rx="2.5" fill="#7a5410" opacity="0.5"/>
+      <rect x="789" y="412" width="28" height="5" rx="2.5" fill="#ffffff" opacity="0.32"/>
+      <rect x="789" y="424" width="28" height="5" rx="2.5" fill="#ffffff" opacity="0.32"/>
+      <!-- violet / vector -->
+      <rect x="835" y="168" width="44" height="284" rx="7" fill="#6b4fbb"/>
+      <rect x="842" y="168" width="4" height="284" fill="#ffffff" opacity="0.16"/>
+      <rect x="846" y="188" width="22" height="50" rx="4" fill="#f4efe2" opacity="0.95"/>
+      <rect x="850" y="201" width="14" height="5" rx="2.5" fill="#3d2c74" opacity="0.65"/>
+      <rect x="850" y="213" width="14" height="5" rx="2.5" fill="#3d2c74" opacity="0.5"/>
+      <rect x="844" y="412" width="26" height="5" rx="2.5" fill="#ffffff" opacity="0.32"/>
+      <rect x="844" y="424" width="26" height="5" rx="2.5" fill="#ffffff" opacity="0.32"/>
+      <!-- teal / hybrid -->
+      <rect x="886" y="218" width="58" height="234" rx="7" fill="#12808d"/>
+      <rect x="893" y="218" width="4" height="234" fill="#ffffff" opacity="0.16"/>
+      <rect x="899" y="238" width="32" height="54" rx="4" fill="#f4efe2" opacity="0.95"/>
+      <rect x="905" y="253" width="20" height="5" rx="2.5" fill="#0b4a52" opacity="0.65"/>
+      <rect x="905" y="265" width="20" height="5" rx="2.5" fill="#0b4a52" opacity="0.5"/>
+      <rect x="898" y="412" width="34" height="5" rx="2.5" fill="#ffffff" opacity="0.32"/>
+      <rect x="898" y="424" width="34" height="5" rx="2.5" fill="#ffffff" opacity="0.32"/>
+      <!-- green / graph -->
+      <rect x="951" y="184" width="46" height="268" rx="7" fill="#4e8a3d"/>
+      <rect x="958" y="184" width="4" height="268" fill="#ffffff" opacity="0.16"/>
+      <rect x="963" y="204" width="22" height="50" rx="4" fill="#f4efe2" opacity="0.95"/>
+      <rect x="967" y="217" width="14" height="5" rx="2.5" fill="#2c5223" opacity="0.65"/>
+      <rect x="967" y="229" width="14" height="5" rx="2.5" fill="#2c5223" opacity="0.5"/>
+      <rect x="960" y="412" width="28" height="5" rx="2.5" fill="#ffffff" opacity="0.32"/>
+      <rect x="960" y="424" width="28" height="5" rx="2.5" fill="#ffffff" opacity="0.32"/>
+      <!-- blue / structure -->
+      <rect x="1004" y="208" width="54" height="244" rx="7" fill="#2f61b0"/>
+      <rect x="1011" y="208" width="4" height="244" fill="#ffffff" opacity="0.16"/>
+      <rect x="1017" y="228" width="28" height="52" rx="4" fill="#f4efe2" opacity="0.95"/>
+      <rect x="1022" y="242" width="18" height="5" rx="2.5" fill="#1d3d6e" opacity="0.65"/>
+      <rect x="1022" y="254" width="18" height="5" rx="2.5" fill="#1d3d6e" opacity="0.5"/>
+      <rect x="1016" y="412" width="30" height="5" rx="2.5" fill="#ffffff" opacity="0.32"/>
+      <rect x="1016" y="424" width="30" height="5" rx="2.5" fill="#ffffff" opacity="0.32"/>
+      <!-- pink / web -->
+      <rect x="1065" y="164" width="42" height="288" rx="7" fill="#b03a6a"/>
+      <rect x="1072" y="164" width="4" height="288" fill="#ffffff" opacity="0.16"/>
+      <rect x="1076" y="184" width="20" height="48" rx="4" fill="#f4efe2" opacity="0.95"/>
+      <rect x="1079" y="197" width="14" height="5" rx="2.5" fill="#6e2342" opacity="0.65"/>
+      <rect x="1079" y="209" width="14" height="5" rx="2.5" fill="#6e2342" opacity="0.5"/>
+      <rect x="1073" y="412" width="26" height="5" rx="2.5" fill="#ffffff" opacity="0.32"/>
+      <rect x="1073" y="424" width="26" height="5" rx="2.5" fill="#ffffff" opacity="0.32"/>
+    </g>
+
+    <!-- question bubble -->
+    <g transform="rotate(-2 951 131)">
+      <rect x="806" y="110" width="306" height="68" rx="20" fill="#000000" opacity="0.3" filter="url(#soft)"/>
+      <rect x="800" y="98" width="306" height="68" rx="20" fill="#f7f3e8"/>
+      <path d="M840 162 L828 190 L872 164 Z" fill="#f7f3e8"/>
+      <text x="828" y="141" font-family="Noto Sans, sans-serif" font-weight="600" font-size="27" fill="#1d1c1a">What is a saga?</text>
+    </g>
+
+    <!-- cited-passage card -->
+    <g transform="rotate(-3 896 469)">
+      <rect x="738" y="390" width="332" height="182" rx="16" fill="#000000" opacity="0.35" filter="url(#soft)"/>
+      <rect x="730" y="378" width="332" height="182" rx="16" fill="#fdfaf1"/>
+      <text x="756" y="408" font-family="Montserrat, Noto Sans, sans-serif" font-weight="700" font-size="15" letter-spacing="3" fill="#b26a00">PASSAGE</text>
+      <text x="756" y="440" font-family="Noto Serif, Georgia, serif" font-style="italic" font-size="19" fill="#33302a">“…each step publishes an event</text>
+      <text x="756" y="468" font-family="Noto Serif, Georgia, serif" font-style="italic" font-size="19" fill="#33302a">or a compensating transaction…”</text>
+      <rect x="798" y="475" width="198" height="6" rx="3" fill="#e9a84a" opacity="0.8"/>
+      <rect x="756" y="492" width="238" height="9" rx="4.5" fill="#1d1c1a" opacity="0.14"/>
+      <rect x="751" y="506" width="292" height="40" rx="20" fill="#2f5d50"/>
+      <text x="897" y="533" text-anchor="middle" font-family="Montserrat, Noto Sans, sans-serif" font-weight="600" font-size="18" fill="#ffffff">Building Microservices · 212</text>
+    </g>
+  </g>
+
+  <use href="#spark" transform="translate(774 118) scale(0.9)" fill="#7cc4ad"/>
+  <use href="#spark" transform="translate(1132 336) scale(0.7)" fill="#e9a84a"/>
+</svg>

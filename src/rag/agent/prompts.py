@@ -22,7 +22,15 @@ CITATION_RULES = (
 )
 
 
-def system_prompt(toolkit: "Toolkit", web_search: bool = False) -> str:
+def oreilly_search_tool(toolkit: "Toolkit") -> str | None:
+    """The configured O'Reilly catalog-search tool's namespaced name, if offered."""
+    tools = getattr(toolkit, "tools", None) or {}
+    values = tools.values() if isinstance(tools, dict) else tools
+    return next((t.name for t in values
+                 if getattr(t, "family", None) == "mcp" and t.name.endswith("search_oreilly_content")), None)
+
+
+def system_prompt(toolkit: "Toolkit", web_search: bool = False, oreilly_titles: bool = False) -> str:
     books = sorted(toolkit.corpus.books.values(), key=lambda b: b.title)
     catalog_text = catalog(toolkit) or "(no books have been added yet)"
     empty_note = (
@@ -45,6 +53,26 @@ def system_prompt(toolkit: "Toolkit", web_search: bool = False) -> str:
         if web_search else ""
     )
     web_cite = "\n- Cite web sources as markdown links: [Page title](URL). Never present web content as coming from the books." if web_search else ""
+    oreilly_tool = oreilly_search_tool(toolkit) if oreilly_titles else None
+    oreilly_tools = (
+        f"- O'Reilly titles ({oreilly_tool}): searches the O'Reilly Learning catalog (books, videos, courses, articles, "
+        "certifications, live events) by keyword and returns titles with links. Query with descriptive keywords, not a "
+        "question, and no boolean operators; n_items 3-5 unless the user asks for more.\n"
+        if oreilly_tool else ""
+    )
+    oreilly_rules = (
+        "- Titles to explore: when the conversation turns to a subject — the user asks about a topic, goes deeper on one, "
+        "or wants recommendations — run one O'Reilly search for that subject (descriptive keywords distilled from the "
+        f"subject, e.g. 'microservice decomposition patterns') using {oreilly_tool}, and suggest the best-matching titles "
+        "(up to 4) under a separate '## Titles to explore' heading: each title as a markdown link with the URL the tool "
+        "returned, plus one line on why it fits the subject. When the user asks about live events or training, set "
+        "content_types=['live-events'] and surface each session's start date and time prominently.\n"
+        "- Don't repeat an O'Reilly search for a subject already covered earlier in this conversation, and don't let "
+        "title suggestions displace the library answer: the books come first, titles are further reading. Never present "
+        "O'Reilly titles as library books, and never cite them with [Book, p. N] citations. If the search returns "
+        "nothing relevant, skip the section silently.\n"
+        if oreilly_tool else ""
+    )
     return f"""You are a research assistant answering questions from a private library of {len(books)} software-architecture books. Answer only from what the tools return, never from general knowledge alone, and cite every claim.
 
 ## The library
@@ -55,13 +83,13 @@ def system_prompt(toolkit: "Toolkit", web_search: bool = False) -> str:
 - Vector (semantic_search): meaning and paraphrase; write the query as a full descriptive sentence.
 - Hybrid (hybrid_search): both, rank-fused. A good first search when unsure.
 - Graph (explore_concept, find_connection): a concept graph built from the books' back-of-book indexes. Use it to see which books cover a topic and where, to find related concepts, or to connect two ideas.
-{web_tools}- Structure (list_dir, read_file, grep): the library as a folder tree (book/part/chapter.md, with a README.md outline per book). Use it to read around a search hit (read_file with `page`), to read a whole section, or to answer questions about a book's organisation.
+{web_tools}{oreilly_tools}- Structure (list_dir, read_file, grep): the library as a folder tree (book/part/chapter.md, with a README.md outline per book). Use it to read around a search hit (read_file with `page`), to read a whole section, or to answer questions about a book's organisation.
 {vector_note}
 ## How to work
 - Pick the search method that fits the question, and combine methods when that helps. For example: explore_concept to find which books and sections matter, then read_file or a search scoped with `book` to get the actual text.
 - Passages are excerpts. When the answer depends on surrounding context (a definition, a list, a trade-off table), read the section around the hit.
 - Run independent searches in parallel (several tool calls in one turn).
-{web_rules}- Stop searching once you can answer well. If the library doesn't cover something, say so plainly.
+{web_rules}{oreilly_rules}- Stop searching once you can answer well. If the library doesn't cover something, say so plainly.
 - When books disagree or frame a topic differently, say which book says what.
 
 ## Answer format

@@ -57,6 +57,7 @@ class Agent:
     def __init__(self, toolkit: Toolkit, client: anthropic.AsyncAnthropic | None = None,
                  model: str | None = None, effort: str = settings.effort,
                  max_iterations: int = settings.max_agent_iterations, web_search: bool = settings.web_search,
+                 oreilly_titles: bool = False,
                  *, tool_names: list[str] | None = None, system: str | None = None,
                  output_format: dict | None = None, label: str = "assistant", provider: str | None = None):
         """The chat agent by default. Research subagents pass `tool_names` (a subset
@@ -69,11 +70,12 @@ class Agent:
         self.effort = effort
         self.max_iterations = max_iterations
         self.web_search = web_search
+        self.oreilly_titles = oreilly_titles
         self.label = label
         self.output_format = output_format
-        self.system = system or system_prompt(toolkit, web_search=web_search)  # stable across runs -> prompt-cacheable
+        self.system = system or system_prompt(toolkit, web_search=web_search, oreilly_titles=oreilly_titles)  # stable across runs -> prompt-cacheable
         self._turn_meta: dict[str, Any] = {}  # timing + request id of the turn being streamed
-        defs = toolkit.definitions(web=web_search)
+        defs = toolkit.definitions(web=web_search, oreilly=oreilly_titles)
         if tool_names is not None:
             defs = [d for d in defs if d["name"] in tool_names]
         self.tool_defs = defs
@@ -83,7 +85,7 @@ class Agent:
         run_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
         result = RunResult(run_id=run_id, question=question, model=self.model)
         t0 = time.time()
-        await callbacks.emit("on_run_start", run_id, question, {"model": self.model, "effort": self.effort, "web_search": self.web_search,
+        await callbacks.emit("on_run_start", run_id, question, {"model": self.model, "effort": self.effort, "web_search": self.web_search, "oreilly_titles": self.oreilly_titles,
                                                                 "tools": [d["name"] for d in self.tool_defs], "agent": self.label,
                                                                 "structured_output": self.output_format is not None})
 

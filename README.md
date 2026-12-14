@@ -135,6 +135,12 @@ claude mcp add --transport http library http://localhost:8765/mcp
 - **Local by default.** It binds to 127.0.0.1 with DNS-rebinding protection. The tools return the books' text, so binding elsewhere (`--host 0.0.0.0`) requires a bearer token: set `RAG_MCP_TOKEN` (or pass `--token`), then add `--header "Authorization: Bearer $RAG_MCP_TOKEN"` to `claude mcp add`.
 - **API keys.** Vector and hybrid search embed the query with Voyage, so they need `VOYAGE_API_KEY`. The other tools are fully local. Web search follows `RAG_WEB_SEARCH`.
 
+### External MCP servers (Settings)
+
+The **Settings** screen (administrator only) manages *outbound* MCP connections: add a server by name, URL, transport (streamable HTTP or SSE) and optional bearer token, then **Test** it — the app connects, initializes, and lists its tools with latency and any error verbatim. Configurations live in `data/mcp-servers.json` (mode 0600; tokens are stored server-side and never sent back to the browser).
+
+A server that is **enabled and has passed a test** contributes its tools to the chat agent, namespaced as `<server>_<tool>` (family `MCP`); each call opens a short-lived session to that server. Cards show the last test outcome and cached tools, and support edit (blank token keeps the saved one), enable/disable, and delete. In research mode the librarian also gets an O’Reilly catalog-search tool when one is configured: the planner adds a sub-question for titles on the subject, the writer carries them into a “Titles to explore” section, and the critic does not penalize that section for lacking book citations. The composer’s **O’Reilly titles** toggle gates all of this (chat and research).
+
 ## Research mode
 
 Tick **Research** next to the message box (or run `uv run rag research "question"` in the terminal), and a team of subagents works on the question until a critic judges the answer good enough:

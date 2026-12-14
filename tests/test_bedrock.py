@@ -44,7 +44,7 @@ class Toolkit:
         self.tools = {"lookup": Tool("lookup", "keyword", "Find a passage", schema,
                                       lambda query: ToolOutput(f"found {query}"))}
 
-    def definitions(self, web=True):
+    def definitions(self, web=True, oreilly=True):
         return [t.definition() for t in self.tools.values()]
 
 
@@ -74,6 +74,25 @@ def test_bedrock_validates_and_retries_research_json():
     assert json.loads(result.answer) == {"score": 7}
     assert len(runtime.requests) == 2
     assert "toolConfig" not in runtime.requests[1]
+
+
+def test_bedrock_forced_answer_flattens_tool_history_without_toolconfig():
+    runtime = Runtime([text_stream("Forced answer.")])
+    client = BedrockClient(runtime)
+
+    async def emit(hook, *args):
+        pass
+
+    history = [{"role": "user", "content": "What is a saga?"},
+               {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "lookup", "input": {"query": "saga"}}]},
+               {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "found saga"}]}]
+    message = asyncio.run(client.stream(model="m", system="Answer now", history=history, tools=[],
+                                        max_tokens=100, emit=emit, meta={}))
+    assert message.content[0].text == "Forced answer."
+    request = runtime.requests[0]
+    assert "toolConfig" not in request
+    sent = json.dumps(request["messages"])
+    assert '"toolResult"' not in sent and '"toolUse"' not in sent and "found saga" in sent
 
 
 def test_bedrock_converts_saved_messages_and_filters_tool_schema():

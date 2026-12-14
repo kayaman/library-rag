@@ -34,7 +34,7 @@ def default_callbacks(*emitters: AgentCallback) -> CallbackManager:
 
 async def ask_in_terminal(question: str, effort: str | None = None) -> int:
     toolkit = await asyncio.to_thread(Toolkit.load)
-    agent = Agent(toolkit, effort=effort or settings.effort)
+    agent = Agent(toolkit, effort=effort or settings.effort, oreilly_titles=True)
     result = await agent.run(Conversation(), question, default_callbacks(ConsoleCallback()))
     return 0 if result.stop_reason != "error" else 1
 

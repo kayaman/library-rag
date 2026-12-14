@@ -55,6 +55,7 @@ const FAMILIES = {
   graph: { label: "Graph", desc: "concept graph from indexes" },
   structure: { label: "Structure", desc: "library as a filesystem" },
   web: { label: "Web", desc: "DuckDuckGo + page reader, BM25" },
+  mcp: { label: "MCP", desc: "external MCP servers (Settings)" },
 };
 
 // ---------------------------------------------------------------------------
@@ -78,10 +79,54 @@ function bookSlugForTitle(title) {
 }
 const pdfHref = (slug, page) => `/pdf/${encodeURIComponent(slug)}#page=${page}`;
 
+const showCosts = () => !!state.info?.admin || document.body.classList.contains("debug");
+const friendlyModel = (info = state.info) =>
+  !info ? "the model"
+  : info.model?.includes("nova-micro") ? "Amazon Nova Micro"
+  : info.model?.includes("nova") ? "Amazon Nova"
+  : info.provider === "bedrock" ? "Amazon Bedrock"
+  : info.model || "the model";
+
 function pdfLink(slug, page, label, attrs = {}) {
   if (state.info?.admin) return h("a", { ...attrs, href: pdfHref(slug, page), target: "_blank", rel: "noopener" }, label);
-  return h("span", attrs, label);
+  // Public readers can't open the PDF, but a citation is never a dead end:
+  // the button opens the indexed passage for that page instead.
+  return h("button", { ...attrs, type: "button", "data-cite-slug": slug, "data-cite-page": String(page), title: attrs.title || "Read this passage" }, label);
 }
+
+/** Open the excerpt drawer for one cited page (public: the passage; admin: also the PDF). */
+async function openExcerpt(slug, page) {
+  const dlg = $("#excerpt-dialog");
+  if (!dlg) return;
+  const book = state.bookBySlug[slug];
+  $("#excerpt-title").textContent = book?.title || "Passage";
+  $("#excerpt-meta").textContent = `p. ${page} · the exact passage behind this citation`;
+  const body = $("#excerpt-body"), foot = $("#excerpt-foot");
+  body.replaceChildren(h("p", { class: "muted" }, "Loading…"));
+  foot.replaceChildren();
+  if (!dlg.open) dlg.showModal();
+  try {
+    const res = await fetch(`/api/books/${encodeURIComponent(slug)}/pages/${encodeURIComponent(page)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (state.info?.admin) {
+      foot.append(h("a", { class: "btn btn-primary btn-sm", href: pdfHref(slug, page), target: "_blank", rel: "noopener" },
+        h("svg", { class: "ic" }, h("use", { href: "#i-book" })), `Open PDF p. ${page}`));
+    }
+    body.replaceChildren(...(data.passages?.length ? data.passages.map((p) =>
+      h("div", { class: "passage" },
+        h("div", { class: "p-head" }, [...(p.section_path || []), `pp. ${p.page_start}${p.page_end !== p.page_start ? "–" + p.page_end : ""}`].join(" › ")),
+        h("p", {}, p.text))) : [h("p", { class: "muted" }, "No indexed passage starts on this page.")]));
+  } catch (e) {
+    body.replaceChildren(h("div", { class: "error-box" }, `Couldn't load this passage (${e.message}).`));
+  }
+}
+document.addEventListener("click", (e) => {
+  const el = e.target.closest?.("[data-cite-slug]");
+  if (el) { e.preventDefault(); openExcerpt(el.dataset.citeSlug, el.dataset.citePage); }
+});
+$("#excerpt-close")?.addEventListener("click", () => $("#excerpt-dialog").close());
+$("#excerpt-dialog")?.addEventListener("click", (e) => { if (e.target.id === "excerpt-dialog") e.target.close(); });
 
 // ---------------------------------------------------------------------------
 // Markdown with clickable citations
@@ -104,7 +149,7 @@ function linkCitations(md) {
       const short = title.length > 26 ? title.slice(0, 24).trimEnd() + "…" : title;
       links.push(state.info?.admin
         ? `<a class="cite" href="${pdfHref(slug, firstPage)}" target="_blank" rel="noopener" title="${esc(title)}, p. ${pages}">${esc(short)} · ${pages}</a>`
-        : `<span class="cite" title="${esc(title)}, p. ${pages}">${esc(short)} · ${pages}</span>`);
+        : `<button type="button" class="cite" data-cite-slug="${esc(slug)}" data-cite-page="${firstPage}" title="${esc(title)}, p. ${pages}">${esc(short)} · ${pages}</button>`);
     }
     return links.join("");
   });
@@ -116,6 +161,19 @@ function renderMarkdown(md) {
   const tpl = document.createElement("template");
   tpl.innerHTML = clean;
   tpl.content.querySelectorAll('a[href^="http"]').forEach((a) => { a.target = "_blank"; a.rel = "noopener noreferrer"; a.classList.add("ext"); });
+  // If the sanitizer stripped the button/data attributes, rebuild them from the
+  // chip's title ("Book title, p. 554") so public citations still open excerpts.
+  tpl.content.querySelectorAll(".cite:not(a):not([data-cite-slug])").forEach((el) => {
+    const m = (el.getAttribute("title") || "").match(/^(.+),\s*pp?\.\s*(\d+)/);
+    if (!m) return;
+    const slug = bookSlugForTitle(m[1]);
+    if (!slug) return;
+    const btn = document.createElement("button");
+    btn.type = "button"; btn.className = "cite"; btn.textContent = el.textContent;
+    btn.title = el.getAttribute("title");
+    btn.dataset.citeSlug = slug; btn.dataset.citePage = m[2];
+    el.replaceWith(btn);
+  });
   return tpl.innerHTML;
 }
 
@@ -368,13 +426,23 @@ R.fetch_url = (d) => h("div", {},
 // ---------------------------------------------------------------------------
 // A Turn: one question, its trace of steps, and the answer
 // ---------------------------------------------------------------------------
+/** Distill a question into O'Reilly keyword search terms (descriptive keywords, not a question). */
+function oreillySubject(text) {
+  const stop = new Set("what is the a an of how do does did i we you should when why can could explain tell me about please give examples working work specific specifically keep keeping across without within this that it its".split(" "));
+  const words = (text || "").toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, " ").split(/[\s-]+/)
+    .filter((w) => w.length > 2 && !stop.has(w));
+  return [...new Set(words)].slice(0, 8).join(" ");
+}
+
 class Turn {
   /** One run's steps and answer. `embedded` draws it inside `mount` (a research subagent's
    * panel) without the question header; `report` renders its final JSON report. */
-  constructor(question, { live = true, convId = null, runIndex = null, mount = thread, embedded = false, report = false } = {}) {
+  constructor(question, { live = true, convId = null, runIndex = null, mount = thread, embedded = false, report = false, oreilly = false } = {}) {
     this.live = live;
     this.embedded = embedded;
     this.report = report;
+    this.question = question;
+    this.oreilly = oreilly;
     this.convId = convId;
     this.runIndex = runIndex;
     this.llm = {};
@@ -386,19 +454,20 @@ class Turn {
     this.cost = 0;
     this.timeline = { llm: {}, tools: {}, inputStart: {} };
 
-    this.summaryLabel = h("span", { class: "label" }, live ? "Working…" : "Steps");
+    this.summaryLabel = h("span", { class: "label" }, live ? "Working…" : "How this answer was found");
     this.familyBar = h("span", { class: "family-bar", "aria-hidden": "true" });
     this.summaryMeta = h("span", { class: "meta" });
     this.steps = h("ol", { class: "steps" });
     this.timelineEl = h("div", { class: "dbg timeline" });
-    this.trace = h("details", { class: "trace", open: true },
+    // Provenance starts collapsed: the answer is the hero, the audit trail is one click away.
+    this.trace = h("details", { class: "trace" },
       h("summary", {}, h("span", { class: "chev" }, "▸"), this.summaryLabel, this.familyBar, this.summaryMeta),
       h("div", { class: "trace-body" }, this.steps, this.timelineEl));
     this.answerBody = h("div", { class: "md" });
     this.answerFoot = h("div", { class: "answer-foot", hidden: true });
     this.answer = h("section", { class: "answer", "aria-live": "polite" }, this.answerBody, this.answerFoot);
     this.answer.hidden = true;
-    this.el = h("article", { class: embedded ? "turn embedded" : "turn" }, embedded ? null : h("div", { class: "question" }, question), this.trace, this.answer);
+    this.el = h("article", { class: embedded ? "turn embedded" : "turn" }, embedded ? null : h("div", { class: "question" }, question), this.answer, this.trace);
     mount.append(this.el);
     this.renderPending = false;
   }
@@ -407,7 +476,7 @@ class Turn {
     const n = Object.keys(this.llm).length, t = Object.keys(this.tools).length;
     const parts = [`${n} LLM call${n === 1 ? "" : "s"}`, `${t} tool call${t === 1 ? "" : "s"}`];
     if (extra.duration_ms != null) parts.push(fmtMs(extra.duration_ms));
-    if (this.cost) parts.push(fmtUsd(this.cost));
+    if (this.cost && showCosts()) parts.push(fmtUsd(this.cost));
     this.summaryMeta.textContent = parts.join(" · ");
   }
 
@@ -420,7 +489,7 @@ class Turn {
   handle(ev) {
     switch (ev.type) {
       case "llm_start": {
-        const head = h("div", { class: "llm-head" }, h("b", {}, `Claude · call ${ev.iteration}`), h("span", {}, `${ev.n_messages} messages in context`), h("span", { class: "meta" }));
+        const head = h("div", { class: "llm-head" }, h("b", {}, `${friendlyModel()} · call ${ev.iteration}`), h("span", {}, `${ev.n_messages} messages in context`), h("span", { class: "meta" }));
         const thinking = h("div", { class: "thinking" });
         const narration = h("div", { class: "narration" });
         const dbg = h("div", { class: "dbg llm-debug" });
@@ -597,7 +666,7 @@ class Turn {
 
   waterfall(totalMs) {
     const rows = [];
-    for (const [it, c] of Object.entries(this.timeline.llm)) if (c.end != null) rows.push({ label: `Claude call ${it}`, start: c.start, end: c.end, ttft: c.ttft, cls: "wf-llm" });
+    for (const [it, c] of Object.entries(this.timeline.llm)) if (c.end != null) rows.push({ label: `Model call ${it}`, start: c.start, end: c.end, ttft: c.ttft, cls: "wf-llm" });
     for (const tl of Object.values(this.timeline.tools)) if (tl.end != null) rows.push({ label: tl.name, start: tl.start, end: tl.end, cls: `wf-tool fam-${tl.family in FAMILIES ? tl.family : "unknown"}` });
     if (!rows.length) return h("div");
     rows.sort((a, b) => a.start - b.start);
@@ -624,16 +693,41 @@ class Turn {
     this.pendingStreaming = streaming;
     if (this.renderPending) return;
     this.renderPending = true;
-    requestAnimationFrame(() => {
+    const draw = () => {
+      if (!this.renderPending) return;  // already drawn by the other path
       this.renderPending = false;
       if (this.report) this.answerBody.replaceChildren(renderReport(this.pendingMd, this.pendingStreaming));
       else this.answerBody.innerHTML = renderMarkdown(this.pendingMd);
       this.answerBody.classList.toggle("cursor", !!this.pendingStreaming);
-    });
+    };
+    requestAnimationFrame(draw);
+    setTimeout(draw, 80);  // rAF never fires in a hidden tab; don't leave the answer blank meanwhile
+  }
+
+  /** Look up O'Reilly titles on this turn's subject and suggest them under the answer. */
+  async loadOreillySuggestions() {
+    const subject = oreillySubject(this.question);
+    if (subject.length < 3) return;
+    const panel = h("section", { class: "oreilly-suggestions", "aria-label": "O'Reilly title suggestions" },
+      h("div", { class: "side-label" }, `O'Reilly titles on “${subject}” — looking…`));
+    this.el.insertBefore(panel, this.trace);
+    try {
+      const res = await fetch("/api/oreilly-suggestions", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query: subject, n_items: 5 }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (!data.titles?.length) { panel.remove(); return; }
+      panel.replaceChildren(
+        h("div", { class: "side-label" }, `O'Reilly titles on “${subject}”`),
+        h("ul", { class: "oreilly-list" }, data.titles.map((t) => h("li", {},
+          h("a", { href: t.url, target: "_blank", rel: "noopener noreferrer" }, t.title),
+          h("span", { class: "oreilly-meta" }, [t.authors?.join(", "), t.format, t.year, t.pages ? `${t.pages} pp.` : null].filter(Boolean).join(" · "))))));
+    } catch { panel.remove(); }  // suggestions are a nicety; never break the answer over them
   }
 
   finish(ev) {
-    this.summaryLabel.textContent = ev.stop_reason === "error" ? "Stopped with an error" : "Steps";
+    this.summaryLabel.textContent = ev.stop_reason === "error" ? "Stopped with an error" : "How this answer was found";
     this.timelineEl.replaceChildren(this.waterfall(ev.duration_ms));
     for (const s of Object.values(this.llm)) s.li.classList.remove("running");
     if (ev.usage) this.cost = ev.usage.cost_usd;
@@ -645,13 +739,13 @@ class Turn {
     if (sources.length) {
       const items = sources.slice(0, 60).map((x) => x.url ? h("li", {},
         h("a", { href: x.url, target: "_blank", rel: "noopener noreferrer" }, x.book_title || hostOf(x.url)), ` — web, ${hostOf(x.url)}`,
-        h("span", { class: "edge-label" }, `  via ${x.via.join(", ")}`)) : h("li", {},
+        h("span", { class: "edge-label" }, `  via ${(x.via || []).join(", ")}`)) : h("li", {},
         pdfLink(x.book, x.page_start, `${x.book_title}, p. ${x.page_start}`),
         x.section ? ` — ${x.section.split(" > ").slice(-1)[0]}` : "",
-        h("span", { class: "edge-label" }, `  via ${x.via.join(", ")}`)));
+        h("span", { class: "edge-label" }, `  via ${(x.via || []).join(", ")}`)));
       foot.push(h("details", { class: "sources" }, h("summary", {}, `${sources.length} passages consulted`), h("ul", {}, items)));
     }
-    if (ev.usage) {
+    if (ev.usage && showCosts()) {
       const u = ev.usage;
       foot.push(h("div", { class: "usage" },
         h("span", {}, h("b", {}, ev.model)),
@@ -663,16 +757,28 @@ class Turn {
         h("span", {}, "time ", h("b", {}, fmtMs(ev.duration_ms)))));
     }
     const exportable = ev.answer && ev.stop_reason !== "error" && this.convId != null && this.runIndex != null;
+    const actions = [];
+    if (ev.answer && ev.stop_reason !== "error") {
+      const copyBtn = h("button", { class: "btn btn-sm", type: "button", onclick: async () => {
+        try { await navigator.clipboard.writeText(ev.answer); }
+        catch { const ta = h("textarea"); ta.value = ev.answer; document.body.append(ta); ta.select(); document.execCommand("copy"); ta.remove(); }
+        const label = copyBtn.querySelector("span"); const prev = label.textContent;
+        label.textContent = "Copied"; setTimeout(() => { label.textContent = prev; }, 1600);
+      } }, h("svg", { class: "ic ic-sm" }, h("use", { href: "#i-copy" })), h("span", {}, "Copy answer"));
+      actions.push(copyBtn);
+    }
     if (exportable) {
       const base = `/api/conversations/${encodeURIComponent(this.convId)}/runs/${this.runIndex}/export`;
-      foot.push(h("div", { class: "export" },
-        h("span", {}, "Export"),
+      actions.push(h("span", { class: "spacer" }),
+        h("span", { class: "muted" }, "Export"),
         h("a", { class: "btn btn-sm", href: `${base}?format=md`, download: "" }, "Markdown"),
-        h("a", { class: "btn btn-sm", href: `${base}?format=pdf`, download: "" }, "PDF")));
+        h("a", { class: "btn btn-sm", href: `${base}?format=pdf`, download: "" }, "PDF"));
     }
+    if (actions.length) foot.push(h("div", { class: "answer-actions export" }, ...actions));
     this.answerFoot.replaceChildren(...foot);
     this.answerFoot.hidden = !foot.length;
     if (foot.length) this.answer.hidden = false;
+    if (this.oreilly && !this.embedded && ev.answer && ev.stop_reason !== "error") this.loadOreillySuggestions();
   }
 }
 
@@ -782,15 +888,16 @@ class ResearchTurn {
     this.finalMount = h("div", { class: "rs-final" });
     this.extraEl = h("div", { class: "rs-extra" });
 
-    const section = (title, body, open = true, cls = "") => h("details", { class: `rs-section ${cls}`, open }, h("summary", {}, title), body);
+    const section = (title, body, open = false, cls = "") => h("details", { class: `rs-section ${cls}`, open }, h("summary", {}, title), body);
+    this.cardEl = h("div", { class: "rs-card" },
+      this.statusEl,
+      section("Plan", this.planEl),
+      section("Choreography", h("div", {}, this.lanesEl, h("details", { class: "rs-log-wrap" }, h("summary", {}, "Event log"), this.logEl)), true),
+      section("Agents", this.agentsEl),
+      section("Reviews", this.reviewsEl));
     this.el = h("article", { class: "turn research" },
       h("div", { class: "question" }, h("span", { class: "rs-badge" }, "Research"), " ", question),
-      h("div", { class: "rs-card" },
-        this.statusEl,
-        section("Plan", this.planEl),
-        section("Choreography", h("div", {}, this.lanesEl, h("details", { class: "rs-log-wrap" }, h("summary", {}, "Event log"), this.logEl))),
-        section("Agents", this.agentsEl, true),
-        section("Reviews", this.reviewsEl)),
+      this.cardEl,
       this.finalMount, this.extraEl);
     thread.append(this.el);
     // The final answer reuses Turn's answer rendering: citations, sources, usage and export.
@@ -833,7 +940,7 @@ class ResearchTurn {
       const report = ["planner", "librarian", "cartographer", "web_scout", "critic"].includes(sc.agent);
       a = this.agents[sc.run] = { det, status, meta, scope: sc, cost: 0, start: ev.t, end: null,
         turn: new Turn(sc.task, { live: this.live, mount: body, embedded: true, report }) };
-      a.turn.trace.open = true;
+      a.turn.trace.open = false;
     }
     if (ev.type === "llm_end") { a.cost += ev.cost_usd || 0; this.cost += ev.cost_usd || 0; }
     a.turn.handle(ev);
@@ -947,8 +1054,8 @@ class ResearchTurn {
     this.statusEl.replaceChildren(
       h("span", { class: `rs-state ${fin ? fin.data.reason : "running"}` }, fin ? REASONS[fin.data.reason] || fin.data.reason : running ? `${running} agent${running === 1 ? "" : "s"} working` : "Working…"),
       h("span", {}, `round ${round}${c ? ` of ${c.max_rounds}` : ""}`),
-      h("span", { class: "rs-budget", title: "spend so far against the research budget" },
-        h("span", { class: "rs-meter" }, h("i", { style: `width:${pct.toFixed(1)}%` })), `${fmtUsd(this.cost)}${budget ? ` / $${budget.toFixed(2)}` : ""}`),
+      showCosts() ? h("span", { class: "rs-budget", title: "spend so far against the research budget" },
+        h("span", { class: "rs-meter" }, h("i", { style: `width:${pct.toFixed(1)}%` })), `${fmtUsd(this.cost)}${budget ? ` / $${budget.toFixed(2)}` : ""}`) : null,
       h("span", {}, fmtMs(Math.max(0, Math.round(elapsed / 100) * 100))),
       c ? h("span", { class: "muted" }, `pass ≥ ${c.min_score}/10 · ${c.concurrency} at once`) : null);
   }
@@ -1093,6 +1200,7 @@ class IngestCard {
           h("span", { class: "meta" }, fmtBytes(size)), this.status),
         h("div", { class: "trace-body" }, this.list, this.foot)));
     $("#empty")?.remove();
+    setView("chat");
     thread.append(this.el);
     stickToBottom = true; maybeScroll();
   }
@@ -1293,7 +1401,12 @@ input.addEventListener("keydown", (e) => {
 
 function setBusy(b) {
   state.busy = b;
-  sendBtn.textContent = b ? "Stop" : "Send";
+  const sendIcon = sendBtn.querySelector(".ic-send"), stopIcon = sendBtn.querySelector(".ic-stop");
+  if (sendIcon) sendIcon.hidden = b;
+  if (stopIcon) stopIcon.hidden = !b;
+  const label = $("#send-label");
+  if (label) label.textContent = b ? "Stop" : "Send";
+  sendBtn.setAttribute("aria-label", b ? "Stop generating" : "Send question");
   sendBtn.classList.toggle("btn-primary", !b);
 }
 
@@ -1310,8 +1423,11 @@ $("#composer").addEventListener("submit", async (e) => {
 });
 
 async function ask(question) {
+  setView("chat");
   const research = $("#research-mode").checked;
-  const turn = research ? new ResearchTurn(question) : new Turn(question);
+  const oreillyWanted = $("#oreilly-titles").checked
+    && !!state.info?.tools?.some((t) => t.family === "mcp" && t.name.endsWith("search_oreilly_content"));
+  const turn = research ? new ResearchTurn(question) : new Turn(question, { oreilly: oreillyWanted });
   maybeScroll();
   setBusy(true);
   state.abort = new AbortController();
@@ -1319,7 +1435,7 @@ async function ask(question) {
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: question, conversation_id: state.conversationId, effort: $("#effort").value, web: $("#web-search").checked, mode: research ? "research" : "chat" }),
+      body: JSON.stringify({ message: question, conversation_id: state.conversationId, effort: $("#effort").value, web: $("#web-search").checked, oreilly: $("#oreilly-titles").checked, mode: research ? "research" : "chat" }),
       signal: state.abort.signal,
     });
     if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`);
@@ -1386,6 +1502,7 @@ async function openConversation(id) {
   state.conversationId = id;
   store.set("rag.conversation", id);
   if (mobile.matches) $(".app").classList.add("sidebar-hidden");
+  setView("chat");
   thread.replaceChildren();
   $("#topbar-title").textContent = conv.title;
   conv.runs.forEach((run, runIndex) => {
@@ -1405,7 +1522,20 @@ $("#new-chat").addEventListener("click", () => {
   location.hash = "";
   window.location.reload();
 });
-$("#toggle-sidebar").addEventListener("click", () => $(".app").classList.toggle("sidebar-hidden"));
+$("#toggle-sidebar").addEventListener("click", () => { $(".app").classList.toggle("sidebar-hidden"); syncBackdrop(); });
+window.addEventListener("resize", () => { if (typeof syncBackdrop === "function") syncBackdrop(); });
+
+// Colour theme: system → light → dark → system, persisted across visits.
+$("#theme-toggle")?.addEventListener("click", () => {
+  const current = store.get("rag.theme");
+  const next = current == null ? (window.matchMedia("(prefers-color-scheme: dark)").matches ? "light" : "dark")
+    : current === "light" ? "dark" : current === "dark" ? null : "light";
+  if (next == null) { delete document.documentElement.dataset.theme; store.set("rag.theme", null); }
+  else { document.documentElement.dataset.theme = next; store.set("rag.theme", next); }
+});
+$("#how-btn")?.addEventListener("click", () => $("#how-dialog").showModal());
+$("#how-close")?.addEventListener("click", () => $("#how-dialog").close());
+$("#how-dialog")?.addEventListener("click", (e) => { if (e.target.id === "how-dialog") e.target.close(); });
 const debugToggle = $("#debug-mode");
 debugToggle.checked = store.get("rag.debug") === "1";
 document.body.classList.toggle("debug", debugToggle.checked);
@@ -1418,17 +1548,299 @@ expandAll.addEventListener("change", () => document.querySelectorAll("details.to
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
-const EXAMPLES = [
-  ["What is a saga, and how do orchestrated and choreographed sagas differ?", "vector + keyword"],
-  ["Which books discuss bounded contexts, and how do their treatments differ?", "graph coverage"],
-  ["How does Conway's Law connect to microservice boundaries?", "graph path"],
-  ["Summarize chapter 3 of Learning Domain-Driven Design.", "filesystem"],
-  ["When should I use the strangler fig pattern, and what are the pitfalls?", "hybrid"],
-  ["How do architecture fitness functions work? Give examples.", "multi-book"],
-];
+function hashView() {
+  return location.hash === "#library" ? "library" : location.hash === "#settings" ? "settings" : "chat";
+}
+
+/** Switch between the chat (ask) view, the Library page, and Settings. */
+function setView(name) {
+  const library = name === "library", settingsView = name === "settings";
+  const lib = $("#library-view"), set = $("#settings-view"), scr = $("#scroller"), comp = $("#composer");
+  if (lib) lib.hidden = !library;
+  if (set) set.hidden = !settingsView;
+  if (scr) scr.hidden = library || settingsView;
+  if (comp) comp.hidden = library || settingsView;
+  $("#nav-ask")?.setAttribute("aria-current", !library && !settingsView ? "page" : "false");
+  $("#nav-library")?.setAttribute("aria-current", library ? "page" : "false");
+  $("#nav-settings")?.setAttribute("aria-current", settingsView ? "page" : "false");
+  if (library) $("#topbar-title").textContent = "Library";
+  else if (settingsView) $("#topbar-title").textContent = "Settings";
+  else if (!state.conversationId) $("#topbar-title").textContent = "New conversation";
+  if (settingsView) {
+    if (state.info?.admin) loadMcpServers();
+    else { const note = $("#settings-admin-note"), content = $("#settings-content"); if (note) note.hidden = false; if (content) content.hidden = true; }
+  }
+  if (mobile.matches && (library || settingsView)) { $(".app").classList.add("sidebar-hidden"); syncBackdrop(); }
+}
+window.addEventListener("hashchange", () => {
+  setView(hashView());
+  if (mobile.matches) syncBackdrop();
+});
+
+function syncBackdrop() {
+  const backdrop = $("#sidebar-backdrop");
+  if (!backdrop) return;
+  backdrop.hidden = !(mobile.matches && !$(".app").classList.contains("sidebar-hidden"));
+}
+$("#sidebar-backdrop")?.addEventListener("click", () => { $(".app").classList.add("sidebar-hidden"); syncBackdrop(); });
+
+/** Start a question from a book card (landing shelf or Library page). */
+function askAbout(question) {
+  if (state.busy) return;
+  setView("chat");
+  $("#empty")?.remove();
+  stickToBottom = true;
+  input.value = question;
+  autosize();
+  $("#composer").requestSubmit();
+}
+
+function bookCard(book, { detailed = false } = {}) {
+  const actions = h("div", { class: "book-actions" },
+    h("button", { class: "btn btn-sm", type: "button", onclick: () => askAbout(`Summarize "${book.title}".`) }, "Summarize"),
+    h("button", { class: "btn btn-primary btn-sm", type: "button", onclick: () => askAbout(`What is "${book.title}" about, and how is it organized?`) }, "Ask about this book"));
+  const children = [
+    h("h3", { class: "book-title" }, book.title),
+    h("p", { class: "book-meta" }, `${book.chapters} chapter${book.chapters === 1 ? "" : "s"} · ${fmtNum(book.pages)} pages`),
+  ];
+  if (detailed) {
+    const body = h("div", {}, h("p", { class: "muted" }, "Loading chapters…"));
+    const det = h("details", { class: "book-chapters" }, h("summary", {}, "Chapters"), body);
+    det.addEventListener("toggle", async () => {
+      if (!det.open || det.dataset.loaded) return;
+      det.dataset.loaded = "1";
+      try {
+        const data = await (await fetch(`/api/books/${encodeURIComponent(book.slug)}`)).json();
+        body.replaceChildren(h("ul", {}, (data.chapter_list || []).map((c) =>
+          h("li", {}, c.title, h("span", { class: "pages" }, `  · pp. ${c.page_start}–${c.page_end}`)))));
+      } catch { body.replaceChildren(h("p", { class: "muted" }, "Chapters unavailable.")); }
+    });
+    children.push(det);
+  }
+  children.push(actions);
+  return h("article", { class: "book-card" }, ...children);
+}
+
+/** Suggested questions built from the actual catalog, so they never reference absent books. */
+function suggestedQuestions(books) {
+  if (!books?.length) return [];
+  const [a, b, c] = books;
+  const qs = [
+    [`What is "${a.title}" about, and how is it organized?`, `start with ${a.title}`],
+    [`Summarize chapter 1 of "${a.title}"`, "chapter summary"],
+  ];
+  if (b) qs.push([`Which books cover the same ground as "${b.title}", and where do they differ?`, "compare across the library"]);
+  qs.push(["What do the books say about bounded contexts?", "across the library"]);
+  if (b) qs.push([`How do "${a.title}" and "${b.title}" differ in their approach?`, "two books, compared"]);
+  if (c) qs.push([`What are the key ideas in "${c.title}"?`, `inside ${c.title}`]);
+  return qs.slice(0, 6);
+}
 
 const mobile = window.matchMedia("(max-width: 760px)");
 if (mobile.matches) $(".app").classList.add("sidebar-hidden");
+
+function renderLibrary(info = state.info, filter = "") {
+  const grid = $("#library-grid");
+  if (!grid || !info) return;
+  const q = filter.trim().toLowerCase();
+  const books = info.books.filter((b) => !q || b.title.toLowerCase().includes(q));
+  grid.replaceChildren(...books.map((b) => bookCard(b, { detailed: true })));
+  const none = $("#library-none");
+  if (none) none.hidden = books.length > 0;
+}
+
+$("#library-filter-input")?.addEventListener("input", (e) => renderLibrary(state.info, e.target.value));
+
+// ---------------------------------------------------------------------------
+// Settings: external MCP servers (add / edit / remove / test)
+// ---------------------------------------------------------------------------
+const mcpState = { servers: [], editingId: null };
+const fmtWhen = (ts) => ts ? new Date(ts * 1000).toLocaleString() : "";
+
+async function loadMcpServers() {
+  const res = await fetch("/api/mcp-servers");
+  const note = $("#settings-admin-note"), content = $("#settings-content");
+  if (res.status === 401) { if (note) note.hidden = false; if (content) content.hidden = true; return; }
+  if (note) note.hidden = true;
+  if (content) content.hidden = false;
+  if (!res.ok) return;
+  mcpState.servers = await res.json();
+  renderMcpServers();
+}
+
+function mcpStatusPill(s) {
+  const lt = s.last_test;
+  if (!lt) return h("span", { class: "pill" }, "not tested");
+  return lt.ok
+    ? h("span", { class: "pill ok" }, `✓ ${lt.tool_count ?? 0} tools · ${lt.latency_ms ?? "—"} ms`)
+    : h("span", { class: "pill err" }, "test failed");
+}
+
+function mcpServerCard(s) {
+  const lt = s.last_test;
+  const enabledBox = h("input", { type: "checkbox", checked: s.enabled, "aria-label": `Enable ${s.name}` });
+  enabledBox.addEventListener("change", async () => {
+    const res = await fetch(`/api/mcp-servers/${encodeURIComponent(s.id)}`, {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: enabledBox.checked }),
+    });
+    if (res.ok) { s.enabled = enabledBox.checked; card.classList.toggle("disabled", !s.enabled); }
+    else enabledBox.checked = !enabledBox.checked;
+  });
+  const testBtn = h("button", { class: "btn btn-sm", type: "button" },
+    h("svg", { class: "ic ic-sm" }, h("use", { href: "#i-pulse" })), h("span", {}, "Test"));
+  testBtn.addEventListener("click", async () => {
+    testBtn.disabled = true;
+    const result = await runMcpTest({ id: s.id });
+    testBtn.disabled = false;
+    if (result) await loadMcpServers();
+  });
+  const editBtn = h("button", { class: "btn btn-sm", type: "button" }, "Edit");
+  editBtn.addEventListener("click", () => startEditMcp(s));
+  const delBtn = h("button", { class: "btn btn-sm", type: "button" }, "Delete");
+  delBtn.addEventListener("click", async () => {
+    if (!delBtn.classList.contains("confirm")) {
+      delBtn.classList.add("confirm"); delBtn.textContent = "Delete?";
+      setTimeout(() => { delBtn.classList.remove("confirm"); delBtn.textContent = "Delete"; }, 3000);
+      return;
+    }
+    const res = await fetch(`/api/mcp-servers/${encodeURIComponent(s.id)}`, { method: "DELETE" });
+    if (res.ok) { if (mcpState.editingId === s.id) resetMcpForm(); await loadMcpServers(); }
+  });
+  const toolsDetails = s.tools?.length ? h("details", { class: "mcp-tools-list" },
+    h("summary", {}, `Tools (${s.tools.length})`),
+    h("ul", {}, s.tools.map((t) => h("li", {}, h("span", { class: "mono" }, t.name), t.description ? ` — ${t.description}` : "")))) : null;
+  const card = h("article", { class: `mcp-server${s.enabled ? "" : " disabled"}` },
+    h("div", { class: "mcp-head" },
+      h("h3", {}, s.name),
+      h("span", { class: "pill" }, s.transport === "sse" ? "SSE" : "Streamable HTTP"),
+      s.enabled ? null : h("span", { class: "pill" }, "disabled"),
+      h("span", { class: "spacer" , style: "flex:1"})),
+    h("p", { class: "mcp-url", title: s.url }, s.url),
+    h("div", { class: "mcp-meta" },
+      mcpStatusPill(s),
+      h("span", {}, s.has_token ? "token set" : "no token"),
+      lt?.ok && lt.server_name ? h("span", {}, `${lt.server_name}${lt.version ? " v" + lt.version : ""}`) : null,
+      lt ? h("span", {}, fmtWhen(lt.at)) : null),
+    lt && !lt.ok && lt.error ? h("div", { class: "mcp-error" }, lt.error) : null,
+    toolsDetails,
+    h("div", { class: "mcp-actions" },
+      h("label", { class: "chip-toggle" }, enabledBox, h("span", {}, "Enabled")),
+      h("span", { class: "spacer" }),
+      testBtn, editBtn, delBtn));
+  return card;
+}
+
+function renderMcpServers() {
+  const list = $("#mcp-list");
+  if (!list) return;
+  list.replaceChildren(...mcpState.servers.map(mcpServerCard));
+  const empty = $("#mcp-empty"), count = $("#mcp-count");
+  if (empty) empty.hidden = mcpState.servers.length > 0;
+  if (count) count.textContent = mcpState.servers.length ? `${mcpState.servers.length} configured` : "";
+}
+
+function renderMcpTestResult(result) {
+  const box = $("#mcp-test-result");
+  if (!box) return;
+  if (!result.ok) {
+    box.replaceChildren(h("div", { class: "mcp-test-result" },
+      h("div", { class: "mcp-test-head" }, h("span", { class: "pill err" }, "Connection failed"),
+        result.latency_ms != null ? h("span", { class: "muted" }, `${result.latency_ms} ms`) : null),
+      h("div", { class: "mcp-error" }, result.error || "Unknown error")));
+    return;
+  }
+  const tools = result.tools || [];
+  box.replaceChildren(h("div", { class: "mcp-test-result" },
+    h("div", { class: "mcp-test-head" },
+      h("span", { class: "pill ok" }, `✓ Connected · ${result.latency_ms} ms`),
+      h("b", {}, result.server_name || "MCP server"),
+      result.version ? h("span", { class: "muted" }, `v${result.version}`) : null,
+      result.protocol_version ? h("span", { class: "muted" }, `protocol ${result.protocol_version}`) : null),
+    result.instructions ? h("p", { class: "muted", style: "margin:0" }, result.instructions) : null,
+    tools.length ? h("ul", { class: "mcp-tools" }, tools.map((t) => h("li", {},
+      h("span", { class: "mono tool-name" }, t.name),
+      t.description ? h("span", { class: "tool-desc" }, t.description) : null,
+      h("details", {}, h("summary", {}, "input schema"), h("pre", { class: "raw" }, json(t.input_schema))))))
+      : h("p", { class: "muted" }, "The server responded but offers no tools.")));
+}
+
+async function runMcpTest(payload) {
+  const box = $("#mcp-test-result");
+  if (box) box.replaceChildren(h("div", { class: "mcp-test-result" }, h("span", { class: "muted" }, "Connecting…")));
+  const btn = $("#mcp-test-btn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch("/api/mcp-servers/test", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { renderMcpTestResult({ ok: false, error: data.detail || `HTTP ${res.status}` }); return null; }
+    renderMcpTestResult(data);
+    return data;
+  } catch (e) {
+    renderMcpTestResult({ ok: false, error: e.message });
+    return null;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function resetMcpForm() {
+  mcpState.editingId = null;
+  $("#mcp-form").reset();
+  $("#mcp-enabled").checked = true;
+  $("#mcp-token").placeholder = "Stored on the server, never shown back";
+  $("#mcp-form-title").textContent = "Add a server";
+  $("#mcp-submit").textContent = "Add server";
+  $("#mcp-cancel-edit").hidden = true;
+}
+
+function startEditMcp(s) {
+  mcpState.editingId = s.id;
+  $("#mcp-name").value = s.name;
+  $("#mcp-url").value = s.url;
+  $("#mcp-transport").value = s.transport;
+  $("#mcp-enabled").checked = s.enabled;
+  const token = $("#mcp-token");
+  token.value = "";
+  token.placeholder = s.has_token ? "Saved token — leave blank to keep it" : "Bearer token (optional)";
+  $("#mcp-form-title").textContent = `Edit “${s.name}”`;
+  $("#mcp-submit").textContent = "Save changes";
+  $("#mcp-cancel-edit").hidden = false;
+  $("#mcp-form").scrollIntoView({ behavior: "smooth", block: "start" });
+  $("#mcp-name").focus();
+}
+
+$("#mcp-cancel-edit")?.addEventListener("click", resetMcpForm);
+$("#mcp-test-btn")?.addEventListener("click", async () => {
+  const url = $("#mcp-url").value.trim();
+  if (!url && !mcpState.editingId) { renderMcpTestResult({ ok: false, error: "Enter a server URL first." }); return; }
+  const result = await runMcpTest({
+    id: mcpState.editingId || undefined,
+    url: url || undefined,
+    transport: $("#mcp-transport").value,
+    token: mcpState.editingId ? ($("#mcp-token").value || null) : $("#mcp-token").value,
+  });
+  if (result?.ok && mcpState.editingId) await loadMcpServers();
+});
+$("#mcp-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const editing = mcpState.editingId;
+  const body = {
+    name: $("#mcp-name").value.trim(), url: $("#mcp-url").value.trim(),
+    transport: $("#mcp-transport").value,
+    token: editing ? ($("#mcp-token").value || null) : $("#mcp-token").value,
+    enabled: $("#mcp-enabled").checked,
+  };
+  const res = await fetch(editing ? `/api/mcp-servers/${encodeURIComponent(editing)}` : "/api/mcp-servers", {
+    method: editing ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { renderMcpTestResult({ ok: false, error: data.detail || `HTTP ${res.status}` }); return; }
+  resetMcpForm();
+  $("#mcp-test-result").replaceChildren();
+  await loadMcpServers();
+});
 
 /** Catalog (for citation links), sidebar stats and tool legend. Re-run after a book is added. */
 async function refreshInfo() {
@@ -1440,7 +1852,31 @@ async function refreshInfo() {
     state.bookBySlug[b.slug] = b;
     state.bookByKey.push([normKey(b.title), b.slug]);
   }
-  $("#brand-sub").textContent = `${info.books.length} books · ${info.model}`;
+  const nBooks = info.books.length;
+  $("#brand-sub").textContent = nBooks ? `${nBooks} book${nBooks === 1 ? "" : "s"} · ${friendlyModel(info)}` : "no books yet";
+  const navCount = $("#nav-count");
+  if (navCount) { navCount.textContent = nBooks ? String(nBooks) : ""; navCount.hidden = !nBooks; }
+  const oreillyWrap = $("#oreilly-wrap");
+  if (oreillyWrap) oreillyWrap.hidden = !info.tools?.some((t) => t.family === "mcp" && t.name.endsWith("search_oreilly_content"));
+  const adminEls = info.admin;
+  for (const id of ["#admin-section", "#expand-all-wrap", "#debug-wrap", "#nav-settings"]) $(id).hidden = !adminEls;
+  // Landing hero + shelf, and the Library page, all from the live catalog.
+  // The hero/shelf/examples live inside #empty, which is removed once a
+  // conversation opens — guard every lookup so later refreshes stay harmless.
+  const setText = (sel, val) => { const el = $(sel); if (el) el.textContent = val; };
+  setText("#hero-title", nBooks ? `Ask ${nBooks} book${nBooks === 1 ? "" : "s"}` : "Ask your library");
+  setText("#hero-sub", nBooks
+    ? `Answers come only from the ${nBooks} books on the shelf, and every claim cites the passage it came from. Click a citation to read the exact excerpt.`
+    : "No books have been added yet. Once a book is on the shelf, you can ask it anything and every answer will cite its passages.");
+  const shelfHead = $("#shelf-head"); if (shelfHead) shelfHead.hidden = !nBooks;
+  const shelf = $("#shelf"); if (shelf) shelf.replaceChildren(...info.books.slice(0, 6).map((b) => bookCard(b)));
+  setText("#library-title", nBooks ? `Library — ${nBooks} book${nBooks === 1 ? "" : "s"}` : "Library");
+  renderLibrary(info);
+  const suggestions = suggestedQuestions(info.books);
+  const exWrap = $("#examples-wrap"); if (exWrap) exWrap.hidden = !suggestions.length;
+  const exEl = $("#examples");
+  if (exEl) exEl.replaceChildren(...suggestions.map(([q, tag]) =>
+    h("button", { class: "example", type: "button", onclick: () => askAbout(q) }, q, h("small", {}, tag))));
 
   const st = info.stats;
   const rows = [
@@ -1465,6 +1901,9 @@ async function boot() {
   const savedWeb = store.get("rag.web");
   webBox.checked = savedWeb == null ? info.web_search : savedWeb === "1";
   webBox.addEventListener("change", () => store.set("rag.web", webBox.checked ? "1" : "0"));
+  const oreillyBox = $("#oreilly-titles");
+  oreillyBox.checked = store.get("rag.oreilly") !== "0";  // on by default when an O'Reilly server is configured
+  oreillyBox.addEventListener("change", () => store.set("rag.oreilly", oreillyBox.checked ? "1" : "0"));
   const researchBox = $("#research-mode");
   researchBox.checked = store.get("rag.research") === "1";
   const syncResearch = () => {
@@ -1474,18 +1913,22 @@ async function boot() {
   researchBox.addEventListener("change", syncResearch);
   syncResearch();
   $("#effort").replaceChildren(...info.efforts.map((e) => h("option", { value: e, selected: e === info.effort }, e)));
-  $("#examples").replaceChildren(...EXAMPLES.map(([q, tag]) => h("button", { class: "example", type: "button", onclick: () => { input.value = q; autosize(); $("#composer").requestSubmit(); } }, q, h("small", {}, tag))));
+  $("#effort-wrap").hidden = info.efforts.length <= 1;  // a one-option select is just clutter
+  setView(location.pathname === "/settings" ? "settings" : location.pathname === "/library" ? "library" : hashView());
 
   const problems = [];
-  if (info.provider === "anthropic" && !info.anthropic_key) problems.push("ANTHROPIC_API_KEY is not set: add it to .env and restart.");
-  if (!st.vector_index) problems.push(info.voyage_key ? "Vector index not built yet: run `uv run rag ingest`." : "VOYAGE_API_KEY is not set, so vector search is off (keyword, graph and filesystem search still work).");
+  if (info.provider === "anthropic" && !info.anthropic_key) problems.push("The language model is not configured yet.");
+  if (!st.vector_index) problems.push(info.admin
+    ? (info.voyage_key ? "Vector index not built yet: run `uv run rag ingest`." : "VOYAGE_API_KEY is not set, so vector search is off (keyword, graph and filesystem search still work).")
+    : "Meaning-based (vector) search is being prepared; keyword, graph and chapter search already work.");
   if (problems.length) {
     $("#banner").hidden = false;
     $("#banner").replaceChildren(...problems.map((p) => h("div", {}, p)));
   }
   const convs = await loadConversations();
   const last = store.get("rag.conversation");
-  if (last && convs.some((c) => c.id === last)) await openConversation(last);
+  // A deep link to Library/Settings wins over restoring the last conversation.
+  if (last && location.pathname === "/" && hashView() === "chat" && convs.some((c) => c.id === last)) await openConversation(last);
   // Replay recent jobs, including those recovered after a server restart.
   if (info.admin) {
     const jobsResponse = await fetch("/api/jobs");
@@ -1494,6 +1937,7 @@ async function boot() {
       for (const job of jobs.slice(0, 20).reverse()) new IngestCard(job.filename, job.size).attach(job.id);
     }
   }
+  if (info.admin) loadMcpServers();
   input.focus();
 }
 

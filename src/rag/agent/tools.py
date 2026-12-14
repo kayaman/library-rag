@@ -58,27 +58,35 @@ _TYPES = {"string": str, "integer": int, "boolean": bool}
 def validate_input(schema: dict, args: Any) -> dict:
     """Minimal JSON-schema check. Eager input streaming means the API no longer
     validates tool inputs for us, so a truncated or mistyped input must be
-    caught here rather than reaching the handler."""
+    caught here rather than reaching the handler.
+
+    Schemas here are JSON schemas generally (external MCP tools may use types
+    beyond string/integer/boolean, or omit `properties` entirely): anything we
+    don't understand is passed through untouched for the handler to judge."""
     if not isinstance(args, dict):
         raise ValueError("tool input must be a JSON object")
-    props = schema["properties"]
-    for key in schema.get("required", []):
+    props = schema.get("properties") or {}
+    for key in schema.get("required", []) or []:
         if key not in args:
             raise ValueError(f"missing required field {key!r}")
     out = {}
     for key, val in args.items():
         if key not in props:
             raise ValueError(f"unknown field {key!r}; allowed: {sorted(props)}")
-        spec = props[key]
-        typ = _TYPES[spec["type"]]
+        spec = props[key] if isinstance(props[key], dict) else {}
+        if "enum" in spec and val not in spec["enum"]:
+            raise ValueError(f"field {key!r} must be one of {spec['enum']}")
+        type_name = spec.get("type")
+        if type_name not in _TYPES:
+            out[key] = val
+            continue
+        typ = _TYPES[type_name]
         if typ is int and isinstance(val, str) and val.strip().lstrip("-").isdigit():
             val = int(val)
         if not isinstance(val, typ) or (typ is int and isinstance(val, bool)):
             raise ValueError(f"field {key!r} must be {spec['type']}")
         if typ is int:
             val = max(spec.get("minimum", val), min(spec.get("maximum", val), val))
-        if "enum" in spec and val not in spec["enum"]:
-            raise ValueError(f"field {key!r} must be one of {spec['enum']}")
         out[key] = val
     return out
 
@@ -122,12 +130,50 @@ BOOK_PARAM = {
 K_PARAM = {"type": "integer", "minimum": 1, "maximum": 20, "description": "Number of results (default 8)."}
 
 
+def _external_mcp_handler(server: dict, tool_name: str):
+    """Sync handler for the agent loop (which runs handlers in a thread):
+    opens a short-lived MCP session per call and returns its text."""
+    import asyncio
+
+    async def handler(**args) -> ToolOutput:
+        from rag import external_mcp
+
+        text = await external_mcp.call_mcp_tool(server, tool_name, args)
+        return ToolOutput(text, {"mcp_server": server.get("name"), "mcp_tool": tool_name})
+
+    def sync_handler(**args) -> ToolOutput:
+        return asyncio.run(handler(**args))
+
+    return sync_handler
+
+
 class Toolkit:
     def __init__(self, corpus: Corpus, bm25: BM25Index, vectors: VectorIndex | None, graph: ConceptGraph, fs: LibraryFS,
                  web: WebReader | None = None):
         self.corpus, self.bm25, self.vectors, self.graph, self.fs = corpus, bm25, vectors, graph, fs
         self.web = web
         self.tools: dict[str, Tool] = {t.name: t for t in self._build()}
+        self._register_external_mcp()
+
+    def _register_external_mcp(self) -> None:
+        """Offer tested-and-enabled external MCP servers' tools to chat, namespaced."""
+        try:
+            from rag.external_mcp import load_servers, mcp_tool_name, normalize_schema
+        except Exception:
+            return
+        for server in load_servers():
+            if not server.get("enabled") or not server.get("tools"):
+                continue
+            for cached in server["tools"]:
+                if not isinstance(cached, dict) or not cached.get("name"):
+                    continue
+                name = mcp_tool_name(server.get("name", "mcp"), cached["name"])
+                if name in self.tools:
+                    continue
+                blurb = cached.get("description") or cached.get("title") or cached["name"]
+                self.tools[name] = Tool(
+                    name, "mcp", f"External MCP tool from {server.get('name', 'an MCP server')}: {blurb}"[:2000],
+                    normalize_schema(cached.get("input_schema")), _external_mcp_handler(server, cached["name"]))
 
     @classmethod
     def load(cls, log=print) -> "Toolkit":
@@ -152,8 +198,15 @@ class Toolkit:
         log(f"loaded {len(corpus)} chunks, {bm25.vocabulary_size} terms, {len(graph.concepts)} concepts in {time.time() - t:.1f}s")
         return cls(corpus, bm25, vectors, graph, fs, WebReader(settings.data_dir / "web_cache"))
 
-    def definitions(self, web: bool = True) -> list[dict]:
-        return [t.definition() for t in self.tools.values() if web or t.family != "web"]
+    def definitions(self, web: bool = True, oreilly: bool = True) -> list[dict]:
+        def offered(t: Tool) -> bool:
+            if t.family == "web" and not web:
+                return False
+            if not oreilly and t.family == "mcp" and t.name.endswith("search_oreilly_content"):
+                return False  # the "O'Reilly titles" toggle gates only this suggestion tool
+            return True
+
+        return [t.definition() for t in self.tools.values() if offered(t)]
 
     def stats(self) -> dict:
         return {
