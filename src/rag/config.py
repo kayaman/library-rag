@@ -87,6 +87,14 @@ class Settings:
     chat_requests_per_day: int = int(_env("RAG_CHAT_PER_DAY", "60"))
     research_requests_per_day: int = int(_env("RAG_RESEARCH_PER_DAY", "3"))
     max_concurrent_chats: int = int(_env("RAG_MAX_CONCURRENT_CHATS", "2"))
+    # Accounts (public mode): sign-up needs administrator approval; each approved
+    # account may ask RAG_USER_DAILY_LIMIT questions per UTC day (chat + research
+    # share the pool). 0 = unlimited.
+    user_daily_limit: int = int(_env("RAG_USER_DAILY_LIMIT", "3"))
+    allow_signup: bool = _env("RAG_ALLOW_SIGNUP", "1").lower() not in ("0", "false", "no", "off")
+    session_days: int = int(_env("RAG_SESSION_DAYS", "30"))
+    login_attempts: int = int(_env("RAG_LOGIN_ATTEMPTS", "10"))  # failed logins per IP per 15 minutes
+    register_attempts_per_day: int = int(_env("RAG_REGISTER_PER_DAY", "10"))
 
     @property
     def model(self) -> str:

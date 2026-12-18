@@ -112,12 +112,14 @@ def test_failed_build_does_not_replace_published_generation(isolated, monkeypatc
 def test_public_mode_isolates_conversations_and_protects_admin_routes(isolated, monkeypatch):
     public = replace(isolated, public_mode=True, admin_token="secret-token",
                      chat_requests_per_minute=1, chat_requests_per_day=10,
-                     research_requests_per_day=10, max_concurrent_chats=2)
+                     research_requests_per_day=10, max_concurrent_chats=2,
+                     user_daily_limit=10, register_attempts_per_day=100)
     monkeypatch.setattr(server, "settings", public)
     server.state.conversations.clear()
     server.state.ui_runs.clear()
     server.state.locks.clear()
     server.state.rate_buckets.clear()
+    server.state.login_failures.clear()
     server.state.active_chats = 0
 
     async def fake_run(self, conversation, question, callbacks):
@@ -126,6 +128,16 @@ def test_public_mode_isolates_conversations_and_protects_admin_routes(isolated, 
         return result
 
     monkeypatch.setattr(server.Agent, "run", fake_run)
+    admin = {"x-rag-admin": "secret-token"}
+
+    def sign_up_and_approve(client, email):
+        res = client.post("/api/auth/register", json={"email": email, "name": email.split("@")[0],
+                                                      "password": "correct-horse-9"})
+        assert res.status_code == 201
+        user_id = res.json()["user"]["id"]
+        assert client.post(f"/api/admin/users/{user_id}/approve", headers=admin).status_code == 200
+        return user_id
+
     with TestClient(server.app) as client:
         def as_visitor(value):
             client.cookies.clear()
@@ -147,17 +159,24 @@ def test_public_mode_isolates_conversations_and_protects_admin_routes(isolated, 
         assert cited.status_code == 200 and cited.json()["passages"]
         assert client.get("/api/jobs").status_code == 401
         assert client.get("/api/traces").status_code == 401
+        # Anonymous execution is refused: only approved accounts may ask.
+        anon = client.post("/api/chat", json={"message": "hello"})
+        assert anon.status_code == 401 and anon.json()["detail"]["code"] == "sign_in_required"
 
         as_visitor("a" * 32)
+        ada_id = sign_up_and_approve(client, "ada@example.com")
         answer = client.post("/api/chat", json={"message": "hello"})
         assert answer.status_code == 200
+        # The per-minute IP limit fires next — and must not burn a daily slot.
         assert client.post("/api/chat", json={"message": "again"}).status_code == 429
+        assert client.get("/api/auth/me").json()["user"]["usage"]["used"] == 1
         conv_id = next(iter(server.state.conversations))
-        assert server.state.conversations[conv_id].owner == "a" * 32
+        assert server.state.conversations[conv_id].owner == f"user:{ada_id}"
         assert [c["id"] for c in client.get("/api/conversations").json()] == [conv_id]
         assert client.get(f"/api/conversations/{conv_id}/runs/0/export").status_code == 200
 
-        as_visitor("b" * 32)
+        # A different account (registering replaces the session cookie) sees none of it.
+        sign_up_and_approve(client, "bob@example.com")
         assert client.get("/api/conversations").json() == []
         assert client.get(f"/api/conversations/{conv_id}").status_code == 404
         assert client.get(f"/api/conversations/{conv_id}/runs/0/export").status_code == 404

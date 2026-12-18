@@ -191,6 +191,11 @@ Resources:
           RAG_CHAT_PER_DAY=60
           RAG_RESEARCH_PER_DAY=3
           RAG_MAX_CONCURRENT_CHATS=2
+          RAG_USER_DAILY_LIMIT=3
+          RAG_ALLOW_SIGNUP=1
+          RAG_SESSION_DAYS=30
+          RAG_LOGIN_ATTEMPTS=10
+          RAG_REGISTER_PER_DAY=10
           RAG_WEB_SEARCH=1
           EOF
           chmod 600 .env.production

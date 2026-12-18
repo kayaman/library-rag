@@ -699,3 +699,24 @@ dialog.excerpt-dialog::backdrop { background: rgba(20, 18, 12, .45); }
 .oreilly-list a { color: var(--text); font-weight: 600; text-decoration: none; }
 .oreilly-list a:hover { text-decoration: underline; color: var(--accent); }
 .oreilly-meta { font-size: var(--t-xs); color: var(--text-3); }
+
+/* ---------------------------------------------------------------------------
+   Accounts: sign-in screen, account box, composer note, admin user list
+--------------------------------------------------------------------------- */
+.account-name { font-weight: 650; font-size: var(--t-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#account-box .btn { margin-top: var(--s2); }
+.signin-view { flex: 1; overflow-y: auto; min-height: 0; }
+.signin-inner { max-width: 560px; margin: 0 auto; padding: var(--s6) var(--s5) var(--s7); display: flex; flex-direction: column; gap: var(--s4); }
+.signin-inner h1 { font-family: var(--reading); font-size: var(--t-2xl); margin: 0; }
+.auth-tabs { display: flex; gap: var(--s2); }
+.auth-tabs .btn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.auth-note { max-width: 920px; margin: 0 auto var(--s2); background: var(--surface); border: 1px solid var(--border-strong); border-left: 3px solid var(--accent); padding: var(--s2) var(--s3); border-radius: var(--r-md); font-size: var(--t-sm); color: var(--text-2); display: flex; flex-wrap: wrap; gap: var(--s2) var(--s3); align-items: center; }
+.auth-note a { font-weight: 650; }
+.settings-sub { font-size: var(--t-xl); margin: var(--s3) 0 0; }
+.user-list { display: flex; flex-direction: column; gap: var(--s3); }
+.user-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); box-shadow: var(--shadow); padding: var(--s3) var(--s4); display: flex; flex-direction: column; gap: var(--s2); }
+.user-card.pending { border-left: 3px solid var(--f-keyword); }
+.user-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); }
+.user-head h3 { margin: 0; font-size: var(--t-md); }
+.user-meta { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s3); font-size: var(--t-xs); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.user-actions { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; }

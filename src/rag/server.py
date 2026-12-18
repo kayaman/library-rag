@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from rag import external_mcp
 from rag.agent.callbacks import StreamingCallback
+from rag.auth import AuthStore
 from rag.agent.loop import Agent, Conversation
 from rag.agent.runner import default_callbacks
 from rag.agent.tools import Toolkit
@@ -45,16 +46,19 @@ class State:
     toolkit: Toolkit
     store: Store
     jobs: JobManager
+    auth: AuthStore | None = None
     conversations: dict[str, Conversation] = {}
     ui_runs: dict[str, list[dict]] = {}  # conversation id -> [{question, effort, asked_at, events}]
     locks: dict[str, asyncio.Lock] = {}
     rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+    login_failures: dict[str, deque[float]] = defaultdict(deque)
     active_chats: int = 0
 
 
 state = State()
 VISITOR_COOKIE = "rag_visitor"
 ADMIN_COOKIE = "rag_admin"
+SESSION_COOKIE = "rag_session"
 VISITOR_ID = re.compile(r"^[a-f0-9]{32}$")
 
 
@@ -106,14 +110,112 @@ def _visitor_id(request: Request) -> str:
     return value if VISITOR_ID.match(value) else ""
 
 
-def _owner(request: Request) -> str:
-    return "admin" if _is_admin(request) else _visitor_id(request)
+def _current_user(request: Request) -> dict | None:
+    """The signed-in account for this request (cached per request), if any."""
+    if getattr(state, "auth", None) is None:
+        return None
+    cached = getattr(request.state, "rag_user", None)
+    if cached is not None:
+        return cached or None
+    user = state.auth.user_for_token(request.cookies.get(SESSION_COOKIE, ""))
+    try:
+        request.state.rag_user = user or False
+    except Exception:
+        pass
+    return user
 
 
-def _owns(request: Request, conv: Conversation | None) -> bool:
+def _user_owner(user: dict) -> str:
+    return f"user:{user['id']}"
+
+
+def _owner(request: Request, user: dict | None = None) -> str:
+    if _is_admin(request):
+        return "admin"
+    user = user or _current_user(request)
+    if user:
+        return _user_owner(user)
+    return _visitor_id(request)
+
+
+def _owns(request: Request, conv: Conversation | None, user: dict | None = None) -> bool:
     if conv is None or _is_admin(request) or not settings.public_mode:
         return conv is not None
-    return bool(conv.owner) and conv.owner == _visitor_id(request)
+    # Public mode: conversations belong to the signed-in account. Pre-login
+    # visitor-cookie conversations are therefore visible only to administrators.
+    user = user if user is not None else _current_user(request)
+    return bool(user) and conv.owner == _user_owner(user)
+
+
+def _detail_error(status: int, code: str, message: str, **extra) -> HTTPException:
+    return HTTPException(status, {"code": code, "message": message, **extra})
+
+
+def _require_active_user(request: Request) -> dict | None:
+    """Gate execution to approved accounts in public mode.
+
+    Returns the user, or None when the caller is exempt (local mode or the
+    administrator). Anonymous → 401 sign_in_required, pending → 403
+    awaiting_approval, disabled → 403 account_disabled.
+    """
+    if not settings.public_mode or _is_admin(request):
+        return None
+    user = _current_user(request)
+    if user is None:
+        raise _detail_error(401, "sign_in_required", "Sign in to ask questions.")
+    if user["status"] == "pending":
+        raise _detail_error(403, "awaiting_approval",
+                            "Your account is awaiting approval from the administrator. "
+                            "You can browse the library meanwhile; asking unlocks once approved.")
+    if user["status"] != "active":
+        raise _detail_error(403, "account_disabled", "This account is disabled.")
+    return user
+
+
+def _check_same_origin(request: Request) -> None:
+    """Reject cross-site state-changing auth calls when the browser says where it is from."""
+    if request.headers.get("sec-fetch-site", "").lower() == "cross-site":
+        raise HTTPException(403, "cross-site request")
+    origin = request.headers.get("origin", "")
+    if origin and origin != f"{request.url.scheme}://{request.url.netloc}":
+        # Behind the proxy the public origin may differ in scheme/host spelling; only
+        # block when it clearly names another host.
+        from urllib.parse import urlparse
+        if urlparse(origin).netloc and urlparse(origin).netloc != request.url.netloc:
+            raise HTTPException(403, "cross-origin request")
+
+
+def _login_throttled(request: Request) -> bool:
+    limit = settings.login_attempts
+    if limit <= 0 or not settings.public_mode:
+        return False
+    hits = state.login_failures[_client_ip(request)]
+    now = time.time()
+    while hits and now - hits[0] >= 900:
+        hits.popleft()
+    return len(hits) >= limit
+
+
+def _record_login_failure(request: Request) -> None:
+    state.login_failures[_client_ip(request)].append(time.time())
+
+
+def _clear_login_failures(request: Request) -> None:
+    state.login_failures.pop(_client_ip(request), None)
+
+
+def _set_session_cookie(response: Response, request: Request, raw_token: str) -> None:
+    response.set_cookie(SESSION_COOKIE, raw_token, max_age=settings.session_days * 86400,
+                        path="/", secure=_secure(request), httponly=True, samesite="lax")
+
+
+def _user_view(user: dict | None) -> dict | None:
+    if user is None:
+        return None
+    out = dict(user)
+    if state.auth is not None:
+        out["usage"] = state.auth.usage_info(user["id"], settings.user_daily_limit)
+    return out
 
 
 def _client_ip(request: Request) -> str:
@@ -166,6 +268,7 @@ async def lifespan(app: FastAPI):
     if settings.public_mode and not settings.admin_token:
         log.warning("public mode is enabled without RAG_ADMIN_TOKEN; administrator routes will remain unavailable")
     state.toolkit = await asyncio.to_thread(Toolkit.load, log.info)
+    state.auth = AuthStore(settings.data_dir / "auth.db")
     state.store = Store(settings.data_dir / "rag.db")
     state.jobs = JobManager(on_ready=_reload_toolkit)
     convs, runs = state.store.load()
@@ -211,6 +314,160 @@ async def admin_session(req: AdminSessionRequest, request: Request):
     response.set_cookie(ADMIN_COOKIE, _admin_cookie_value(request), max_age=30 * 24 * 60 * 60,
                         path="/", secure=_secure(request), httponly=True, samesite="lax")
     return response
+
+
+# --- accounts -----------------------------------------------------------------
+
+class RegisterRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    name: str = Field(min_length=1, max_length=80)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+
+def _me_payload(request: Request) -> dict:
+    return {"user": _user_view(_current_user(request)), "admin": _is_admin(request),
+            "public_mode": settings.public_mode, "allow_signup": settings.allow_signup,
+            "user_daily_limit": settings.user_daily_limit}
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+    return _me_payload(request)
+
+
+@app.post("/api/auth/register", status_code=201)
+async def auth_register(req: RegisterRequest, request: Request):
+    _check_same_origin(request)
+    if settings.public_mode and not settings.allow_signup and not _is_admin(request):
+        raise HTTPException(403, "sign-up is currently closed")
+    if not _rate_allow(request, "register-day", settings.register_attempts_per_day, 86400):
+        raise _too_many("too many sign-up attempts from this address today")
+    try:
+        user = await asyncio.to_thread(state.auth.register, req.email, req.name, req.password)
+    except ValueError as e:
+        msg = str(e)
+        raise HTTPException(409 if "already exists" in msg else 422, msg) from None
+    raw = await asyncio.to_thread(state.auth.create_session, user["id"], settings.session_days)
+    response = JSONResponse({"user": _user_view(user)}, status_code=201)
+    _set_session_cookie(response, request, raw)
+    return response
+
+
+@app.post("/api/auth/login")
+async def auth_login(req: LoginRequest, request: Request):
+    _check_same_origin(request)
+    if _login_throttled(request):
+        raise _too_many("too many failed sign-in attempts; wait 15 minutes and try again")
+    user = await asyncio.to_thread(state.auth.authenticate, req.email, req.password)
+    if user is None:
+        _record_login_failure(request)
+        raise _detail_error(401, "invalid_credentials", "Invalid email or password.")
+    if user["status"] == "disabled":
+        raise _detail_error(403, "account_disabled", "This account is disabled.")
+    _clear_login_failures(request)
+    raw = await asyncio.to_thread(state.auth.create_session, user["id"], settings.session_days)
+    response = JSONResponse({"user": _user_view(user)})
+    _set_session_cookie(response, request, raw)
+    return response
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request):
+    _check_same_origin(request)
+    await asyncio.to_thread(state.auth.revoke_session, request.cookies.get(SESSION_COOKIE, ""))
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(SESSION_COOKIE, path="/", secure=_secure(request), httponly=True, samesite="lax")
+    return response
+
+
+class AdminCreateUserRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    name: str = Field(min_length=1, max_length=80)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class AdminResetPasswordRequest(BaseModel):
+    password: str = Field(min_length=8, max_length=128)
+
+
+@app.get("/api/admin/users")
+async def list_users(request: Request):
+    _require_admin(request)
+    return [{"user": _user_view(u), "usage": state.auth.usage_info(u["id"], settings.user_daily_limit)}
+            for u in state.auth.list_users()]
+
+
+@app.post("/api/admin/users", status_code=201)
+async def create_user(req: AdminCreateUserRequest, request: Request):
+    _require_admin(request)
+    _check_same_origin(request)
+    try:
+        user = await asyncio.to_thread(state.auth.register, req.email, req.name, req.password, status="active")
+    except ValueError as e:
+        msg = str(e)
+        raise HTTPException(409 if "already exists" in msg else 422, msg) from None
+    return {"user": _user_view(user)}
+
+
+@app.post("/api/admin/users/{user_id}/approve")
+async def approve_user(user_id: str, request: Request):
+    _require_admin(request)
+    user = await asyncio.to_thread(state.auth.approve, user_id)
+    if user is None:
+        raise HTTPException(404, "no such user")
+    return {"user": _user_view(user)}
+
+
+@app.post("/api/admin/users/{user_id}/disable")
+async def disable_user(user_id: str, request: Request):
+    _require_admin(request)
+    user = await asyncio.to_thread(state.auth.set_status, user_id, "disabled")
+    if user is None:
+        raise HTTPException(404, "no such user")
+    return {"user": _user_view(user)}
+
+
+@app.post("/api/admin/users/{user_id}/enable")
+async def enable_user(user_id: str, request: Request):
+    _require_admin(request)
+    user = await asyncio.to_thread(state.auth.approve, user_id)
+    if user is None:
+        raise HTTPException(404, "no such user")
+    return {"user": _user_view(user)}
+
+
+@app.post("/api/admin/users/{user_id}/reset-password")
+async def reset_user_password(user_id: str, req: AdminResetPasswordRequest, request: Request):
+    _require_admin(request)
+    _check_same_origin(request)
+    try:
+        ok = await asyncio.to_thread(state.auth.reset_password, user_id, req.password)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
+    if not ok:
+        raise HTTPException(404, "no such user")
+    return {"ok": True}
+
+
+@app.delete("/api/admin/users/{user_id}")
+async def delete_user(user_id: str, request: Request):
+    _require_admin(request)
+    _check_same_origin(request)
+    if not await asyncio.to_thread(state.auth.delete_user, user_id):
+        raise HTTPException(404, "no such user")
+    # Their conversations go too (in memory and on disk); the admin keeps theirs.
+    for cid, conv in list(state.conversations.items()):
+        if conv.owner == _user_owner({"id": user_id}):
+            state.conversations.pop(cid, None)
+            state.ui_runs.pop(cid, None)
+            state.locks.pop(cid, None)
+            await asyncio.to_thread(state.store.delete, cid)
+    return {"ok": True}
 
 
 def _reload_toolkit(log) -> dict:
@@ -335,6 +592,7 @@ class OreillySuggestionsRequest(BaseModel):
 @app.post("/api/oreilly-suggestions")
 async def oreilly_suggestions(req: OreillySuggestionsRequest, request: Request):
     """Titles on a subject from the configured O'Reilly MCP server (for the per-answer panel)."""
+    _require_active_user(request)  # same account gate as chat; the lookup itself does not burn a question slot
     if not _is_admin(request):
         if not _rate_allow(request, "oreilly-minute", settings.chat_requests_per_minute, 60):
             raise _too_many("too many title lookups; wait a minute and try again")
@@ -445,7 +703,10 @@ async def info(request: Request):
         "model": settings.model,
         "provider": settings.llm_provider,
         "admin": _is_admin(request),
+        "user": _user_view(_current_user(request)),
         "public_mode": settings.public_mode,
+        "allow_signup": settings.allow_signup,
+        "user_daily_limit": settings.user_daily_limit,
         "effort": "low" if settings.llm_provider == "bedrock" else settings.effort,
         "efforts": ("low",) if settings.llm_provider == "bedrock" else EFFORTS,
         "web_search": settings.web_search,
@@ -549,27 +810,40 @@ class ChatRequest(BaseModel):
 @app.post("/api/chat")
 async def chat(req: ChatRequest, request: Request):
     effort = "low" if settings.llm_provider == "bedrock" else (req.effort if req.effort in EFFORTS else settings.effort)
+    user = _require_active_user(request)  # public mode: only approved accounts may ask
     if not _is_admin(request):
         if not _rate_allow(request, "chat-minute", settings.chat_requests_per_minute, 60):
             raise _too_many("too many questions; wait a minute and try again")
         if not _rate_allow(request, "chat-day", settings.chat_requests_per_day, 86400):
             raise _too_many("daily question limit reached")
-        if req.mode == "research" and not _rate_allow(request, "research-day", settings.research_requests_per_day, 86400):
-            raise _too_many("daily research limit reached")
+        # No separate research allowance: chat and research share the account's daily pool.
     conv = state.conversations.get(req.conversation_id or "")
-    if conv is not None and not _owns(request, conv):
+    if conv is not None and not _owns(request, conv, user):
         raise HTTPException(404, "no such conversation")
-    if conv is None:
-        if req.conversation_id and settings.public_mode and not _is_admin(request):
-            raise HTTPException(404, "no such conversation")
-        conv = Conversation(owner=_owner(request))
-        state.conversations[conv.id] = conv
-    lock = state.locks.setdefault(conv.id, asyncio.Lock())
-    if lock.locked():
+    if conv is None and req.conversation_id and settings.public_mode and not _is_admin(request):
+        raise HTTPException(404, "no such conversation")
+    lock = state.locks.get(conv.id) if conv is not None else None
+    if lock is not None and lock.locked():
         raise HTTPException(409, "this conversation is already answering a question")
     counted = not _is_admin(request)
     if counted and state.active_chats >= max(1, settings.max_concurrent_chats):
         raise _too_many("the assistant is busy; try again shortly")
+    # Reserve the daily slot only now: ownership, lock and concurrency have all
+    # passed, so rejected requests do not burn a question. Chat and research
+    # share this one pool; administrators (and local mode) are exempt.
+    if user is not None and settings.user_daily_limit > 0:
+        allowed, usage = await asyncio.to_thread(state.auth.reserve, user["id"], settings.user_daily_limit)
+        if not allowed:
+            err = _detail_error(429, "daily_limit_reached",
+                                f"Daily question limit reached ({usage['limit']} per day). "
+                                f"Questions reset at {time.strftime('%H:%M UTC', time.gmtime(usage['resets_at']))}.",
+                                used=usage["used"], limit=usage["limit"], remaining=0, resets_at=usage["resets_at"])
+            err.headers = {"Retry-After": str(max(60, int(usage["resets_at"] - time.time())))}
+            raise err
+    if conv is None:
+        conv = Conversation(owner=_owner(request, user))
+        state.conversations[conv.id] = conv
+    lock = state.locks.setdefault(conv.id, asyncio.Lock())
     if counted:
         state.active_chats += 1
 

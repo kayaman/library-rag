@@ -77,6 +77,9 @@
     <symbol id="i-pulse" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
       <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
     </symbol>
+    <symbol id="i-user" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="8" r="4"/><path d="M4 21v-1a8 8 0 0 1 16 0v1"/>
+    </symbol>
     <symbol id="i-gear" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
       <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>
     </symbol>
@@ -97,7 +100,7 @@
       <nav class="main-nav" aria-label="Primary">
         <a class="nav-item" id="nav-ask" href="#/"><svg class="ic"><use href="#i-chat"/></svg><span>Ask</span></a>
         <a class="nav-item" id="nav-library" href="#library"><svg class="ic"><use href="#i-library"/></svg><span>Library</span><span class="nav-count" id="nav-count" hidden></span></a>
-        <a class="nav-item" id="nav-settings" href="#settings" hidden><svg class="ic"><use href="#i-gear"/></svg><span>Settings</span></a>
+        <a class="nav-item" id="nav-settings" href="#settings" hidden><svg class="ic"><use href="#i-gear"/></svg><span>Settings</span><span class="nav-count" id="nav-pending-count" hidden></span></a>
       </nav>
 
       <button class="btn btn-primary btn-block" id="new-chat" type="button"><svg class="ic"><use href="#i-plus"/></svg><span>New chat</span></button>
@@ -106,6 +109,17 @@
         <div class="side-label">Conversations</div>
         <ul id="conv-list"></ul>
       </nav>
+
+      <section class="side-section" id="account-section">
+        <div class="side-label">Account</div>
+        <a class="nav-item" id="nav-signin" href="#signin"><svg class="ic"><use href="#i-user"/></svg><span>Sign in</span></a>
+        <div id="account-box" hidden>
+          <div class="account-name" id="account-name"></div>
+          <p class="side-note" id="account-meta"></p>
+          <button class="btn btn-block btn-sm" id="sign-out" type="button"><span>Sign out</span></button>
+        </div>
+        <p class="side-note" id="account-admin-note" hidden>Administrator — unlimited questions.</p>
+      </section>
 
       <section class="side-section admin-only" id="admin-section" hidden>
         <div class="side-label">Administrator</div>
@@ -137,6 +151,7 @@
           <input type="checkbox" id="debug-mode">
           <span>Debug</span>
         </label>
+        <a class="btn btn-sm" id="topbar-signin" href="#signin" hidden><svg class="ic ic-sm"><use href="#i-user"/></svg><span>Sign in</span></a>
         <button class="btn btn-ghost btn-sm" id="how-btn" type="button"><svg class="ic"><use href="#i-info"/></svg><span>How it works</span></button>
         <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle colour theme" title="Colour theme: system, light or dark">
           <svg class="ic ic-sun"><use href="#i-sun"/></svg><svg class="ic ic-moon"><use href="#i-moon"/></svg>
@@ -176,6 +191,43 @@
         </div>
       </section>
 
+      <section class="signin-view" id="signin-view" hidden aria-label="Sign in">
+        <div class="signin-inner">
+          <p class="eyebrow">Account</p>
+          <h1 id="signin-title">Sign in to ask</h1>
+          <p class="lede" id="signin-sub">Approved accounts can ask questions of the library — up to the daily limit set by the administrator. Browsing the library and reading cited passages stays open without an account.</p>
+          <div class="settings-card" id="signin-status" hidden></div>
+          <div class="auth-tabs" id="auth-tabs">
+            <button class="btn btn-sm" id="tab-login" type="button" aria-pressed="true">Sign in</button>
+            <button class="btn btn-sm" id="tab-register" type="button" aria-pressed="false">Create account</button>
+          </div>
+          <form class="settings-card" id="login-form">
+            <label class="field"><span>Email</span>
+              <input class="text-input" id="login-email" type="email" required autocomplete="email" placeholder="you@example.com">
+            </label>
+            <label class="field"><span>Password</span>
+              <input class="text-input" id="login-password" type="password" required autocomplete="current-password">
+            </label>
+            <div class="error-box" id="login-error" hidden></div>
+            <div class="form-actions"><span class="spacer"></span><button class="btn btn-primary" id="login-submit" type="submit">Sign in</button></div>
+          </form>
+          <form class="settings-card" id="register-form" hidden>
+            <label class="field"><span>Your name</span>
+              <input class="text-input" id="register-name" required maxlength="80" autocomplete="name" placeholder="Ada Lovelace">
+            </label>
+            <label class="field"><span>Email</span>
+              <input class="text-input" id="register-email" type="email" required autocomplete="email" placeholder="you@example.com">
+            </label>
+            <label class="field"><span>Password</span>
+              <input class="text-input" id="register-password" type="password" required minlength="8" autocomplete="new-password">
+              <small class="field-hint">At least 8 characters. Your account stays <b>pending</b> until the administrator approves it — you’ll be signed in meanwhile so you can see its status, but asking unlocks only after approval.</small>
+            </label>
+            <div class="error-box" id="register-error" hidden></div>
+            <div class="form-actions"><span class="spacer"></span><button class="btn btn-primary" id="register-submit" type="submit">Request account</button></div>
+          </form>
+        </div>
+      </section>
+
       <section class="settings-view" id="settings-view" hidden aria-label="Settings">
         <div class="settings-inner">
           <p class="eyebrow">Settings</p>
@@ -185,6 +237,23 @@
           <div class="error-box" id="settings-admin-note" hidden>Administrator access is required to manage MCP servers.</div>
 
           <div id="settings-content">
+            <h2 class="settings-sub">Users</h2>
+            <p class="muted" style="margin:0">New sign-ups wait below until you approve them. Each approved account gets <span id="users-limit">3</span> questions per day (chat and research share the pool); administrators are unlimited. There is no email service, so password resets are done from here.</p>
+            <form class="settings-card" id="user-create-form">
+              <h3 style="margin:0">Add an approved user</h3>
+              <div class="field-row">
+                <label class="field"><span>Name</span><input class="text-input" id="user-create-name" required maxlength="80" autocomplete="off"></label>
+                <label class="field"><span>Email</span><input class="text-input" id="user-create-email" type="email" required autocomplete="off"></label>
+              </div>
+              <label class="field"><span>Temporary password</span><input class="text-input" id="user-create-password" type="password" required minlength="8" autocomplete="new-password"></label>
+              <div class="error-box" id="user-create-error" hidden></div>
+              <div class="form-actions"><span class="spacer"></span><button class="btn btn-primary" type="submit">Create user</button></div>
+            </form>
+            <div class="shelf-head" style="margin-top:0"><h2>Accounts</h2><span class="muted" id="users-count"></span></div>
+            <div class="user-list" id="users-list"></div>
+            <p class="muted" id="users-empty" hidden>No accounts yet. Sign-ups will appear here as pending requests.</p>
+
+            <h2 class="settings-sub">MCP servers</h2>
             <form class="settings-card" id="mcp-form">
               <h2 id="mcp-form-title">Add a server</h2>
               <div class="field-row">
@@ -236,6 +305,7 @@
 
       <form class="composer" id="composer">
         <div class="banner" id="banner" hidden></div>
+        <div class="auth-note" id="auth-note" hidden></div>
         <div class="composer-box">
           <textarea id="input" rows="1" placeholder="Ask about anything in the books…" autocomplete="off" aria-label="Ask a question"></textarea>
           <div class="composer-actions">

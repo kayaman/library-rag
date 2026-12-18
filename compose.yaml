@@ -8,6 +8,11 @@ services:
       RAG_PUBLIC_MODE: "1"
       RAG_TRUST_PROXY: "1"
       RAG_LLM_PROVIDER: bedrock
+      RAG_USER_DAILY_LIMIT: "${RAG_USER_DAILY_LIMIT:-3}"
+      RAG_ALLOW_SIGNUP: "${RAG_ALLOW_SIGNUP:-1}"
+      RAG_SESSION_DAYS: "${RAG_SESSION_DAYS:-30}"
+      RAG_LOGIN_ATTEMPTS: "${RAG_LOGIN_ATTEMPTS:-10}"
+      RAG_REGISTER_PER_DAY: "${RAG_REGISTER_PER_DAY:-10}"
     volumes:
       - ./data:/data
     expose:

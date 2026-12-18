@@ -61,7 +61,18 @@ const FAMILIES = {
 // ---------------------------------------------------------------------------
 // App state
 // ---------------------------------------------------------------------------
-const state = { info: null, conversationId: null, busy: false, abort: null, bookBySlug: {}, bookByKey: [] };
+const state = { info: null, user: null, conversationId: null, busy: false, abort: null, bookBySlug: {}, bookByKey: [] };
+
+/** Error text / code from an API body whose `detail` may be a string or {code, message, …}. */
+const errText = (data, status) => {
+  const d = data?.detail;
+  if (typeof d === "string") return d;
+  if (d?.message) return d.message;
+  return `HTTP ${status}`;
+};
+const errCodeOf = (data) => (typeof data?.detail === "object" ? data.detail.code : undefined);
+const fmtReset = (ts) => ts ? `${new Date(ts * 1000).toISOString().slice(11, 16)} UTC` : "";
+const quotaLeft = (u) => u?.usage?.remaining;
 const thread = $("#thread");
 const scroller = $("#scroller");
 const input = $("#input");
@@ -92,6 +103,102 @@ function pdfLink(slug, page, label, attrs = {}) {
   // Public readers can't open the PDF, but a citation is never a dead end:
   // the button opens the indexed passage for that page instead.
   return h("button", { ...attrs, type: "button", "data-cite-slug": slug, "data-cite-page": String(page), title: attrs.title || "Read this passage" }, label);
+}
+
+// ---------------------------------------------------------------------------
+// Accounts: who is signed in, what they may do, and today's remaining quota.
+// Local mode (public_mode off) and the administrator are exempt from the gate.
+// ---------------------------------------------------------------------------
+function renderAccount() {
+  const pub = !!state.info?.public_mode, admin = !!state.info?.admin, user = state.user;
+  const section = $("#account-section");
+  if (section) section.hidden = !pub;
+  const signinLink = $("#nav-signin"), box = $("#account-box"), adminNote = $("#account-admin-note");
+  if (signinLink) signinLink.hidden = !!user || admin;
+  if (box) box.hidden = !user || admin;
+  if (adminNote) adminNote.hidden = !(admin && pub);
+  const topSignin = $("#topbar-signin");
+  if (topSignin) topSignin.hidden = !pub || !!user || admin;
+  if (user && box && !admin) {
+    $("#account-name").textContent = user.name;
+    const u = user.usage;
+    const meta = user.status === "pending" ? "Awaiting administrator approval"
+      : user.status === "disabled" ? "Account disabled"
+      : u ? `${u.remaining} of ${u.limit} questions left today · resets ${fmtReset(u.resets_at)}` : user.email;
+    $("#account-meta").textContent = `${user.email} · ${meta}`;
+  }
+  // Sign-in screen status box + tab visibility.
+  renderSigninStatus();
+  // Composer note.
+  const note = $("#auth-note");
+  if (note) {
+    if (!pub || admin) { note.hidden = true; }
+    else if (!user) {
+      note.hidden = false;
+      note.replaceChildren(h("span", {}, "You're browsing without an account — the library and cited passages are open, but asking needs an account."),
+        h("a", { href: "#signin" }, "Sign in to ask"));
+    } else if (user.status === "pending") {
+      note.hidden = false;
+      note.replaceChildren(h("span", {}, "Your account is awaiting approval from the administrator. Asking unlocks once you're approved — browsing stays open meanwhile."));
+    } else if (user.status === "disabled") {
+      note.hidden = false;
+      note.textContent = "This account is disabled. Contact the administrator.";
+    } else if (user.usage && user.usage.remaining === 0) {
+      note.hidden = false;
+      note.textContent = `Daily question limit reached (${user.usage.limit} per day). It resets at ${fmtReset(user.usage.resets_at)}.`;
+    } else if (user.usage) {
+      note.hidden = false;
+      note.textContent = `${user.usage.remaining} of ${user.usage.limit} questions left today (resets ${fmtReset(user.usage.resets_at)}).`;
+    } else note.hidden = true;
+  }
+}
+
+function renderSigninStatus() {
+  const box = $("#signin-status"), tabs = $("#auth-tabs");
+  if (!box) return;
+  const user = state.user, admin = state.info?.admin;
+  if (admin) {
+    box.hidden = false;
+    if (tabs) tabs.hidden = true;
+    $("#login-form").hidden = true; $("#register-form").hidden = true;
+    box.replaceChildren(h("b", {}, "You're signed in as the administrator."),
+      h("p", { class: "muted", style: "margin:0" }, "Administrators are exempt from the daily question limit."),
+      h("div", { class: "form-actions" }, h("a", { class: "btn btn-primary btn-sm", href: "#/" }, "Go ask"), h("a", { class: "btn btn-sm", href: "#settings" }, "Settings")));
+    return;
+  }
+  if (!user) {
+    box.hidden = true;
+    if (tabs) tabs.hidden = !(state.info?.allow_signup !== false);
+    return;
+  }
+  box.hidden = false;
+  if (tabs) tabs.hidden = true;
+  $("#login-form").hidden = true; $("#register-form").hidden = true;
+  const u = user.usage;
+  const line = user.status === "pending" ? "Your account is awaiting approval from the administrator. The library is open to browse; asking unlocks once you're approved."
+    : user.status === "disabled" ? "This account is disabled. Contact the administrator."
+    : u ? `${u.remaining} of ${u.limit} questions left today · resets ${fmtReset(u.resets_at)}.` : "";
+  box.replaceChildren(h("b", {}, `${user.name} (${user.email})`),
+    h("p", { class: "muted", style: "margin:0" }, line),
+    h("div", { class: "form-actions" },
+      h("a", { class: "btn btn-primary btn-sm", href: "#/" }, "Go ask"),
+      h("button", { class: "btn btn-sm", type: "button", onclick: () => doSignOut() }, "Sign out")));
+}
+
+async function refreshAuth() {
+  try {
+    const res = await fetch("/api/auth/me");
+    if (res.ok) { state.user = (await res.json()).user; renderAccount(); }
+  } catch { /* offline etc: keep last known state */ }
+  return state.user;
+}
+
+async function doSignOut() {
+  try { await fetch("/api/auth/logout", { method: "POST" }); } catch { /* cookie cleared below anyway */ }
+  store.set("rag.conversation", null);
+  store.set("rag.pending_question", null);
+  location.hash = "#/";
+  window.location.reload();
 }
 
 /** Open the excerpt drawer for one cited page (public: the passage; admin: also the PDF). */
@@ -1415,6 +1522,31 @@ $("#composer").addEventListener("submit", async (e) => {
   if (state.busy) { state.abort?.abort(); return; }
   const question = input.value.trim();
   if (!question) return;
+  // Public mode: only approved accounts may execute. Browsing stays open.
+  if (state.info?.public_mode && !state.info?.admin) {
+    const user = state.user;
+    if (!user) {
+      store.set("rag.pending_question", question);
+      switchAuthTab("login");
+      location.hash = "#signin";
+      return;
+    }
+    if (user.status === "pending") {
+      const note = $("#auth-note");
+      if (note) { note.hidden = false; note.textContent = "Your account is awaiting approval — asking unlocks once the administrator approves it."; }
+      return;
+    }
+    if (user.status !== "active") {
+      const note = $("#auth-note");
+      if (note) { note.hidden = false; note.textContent = "This account is disabled. Contact the administrator."; }
+      return;
+    }
+    if (user.usage && user.usage.remaining === 0) {
+      const note = $("#auth-note");
+      if (note) { note.hidden = false; note.textContent = `Daily question limit reached (${user.usage.limit} per day). It resets at ${fmtReset(user.usage.resets_at)}.`; }
+      return;
+    }
+  }
   input.value = "";
   autosize();
   $("#empty")?.remove();
@@ -1438,7 +1570,11 @@ async function ask(question) {
       body: JSON.stringify({ message: question, conversation_id: state.conversationId, effort: $("#effort").value, web: $("#web-search").checked, oreilly: $("#oreilly-titles").checked, mode: research ? "research" : "chat" }),
       signal: state.abort.signal,
     });
-    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`);
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      if (errCodeOf(data) === "sign_in_required") { store.set("rag.pending_question", question); location.hash = "#signin"; }
+      throw new Error(errText(data, res.status));
+    }
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
@@ -1470,11 +1606,13 @@ async function ask(question) {
   } finally {
     setBusy(false);
     loadConversations();
+    refreshAuth();
   }
 }
 
 async function loadConversations() {
-  const list = await (await fetch("/api/conversations")).json();
+  const res = await fetch("/api/conversations");
+  const list = res.ok ? await res.json() : [];
   $("#conv-list").replaceChildren(...list.map((c) => {
     const del = h("button", { type: "button", class: "conv-del", title: "Delete this conversation", "aria-label": `Delete ${c.title || "conversation"}` }, "×");
     del.addEventListener("click", async (e) => {
@@ -1549,28 +1687,30 @@ expandAll.addEventListener("change", () => document.querySelectorAll("details.to
 // Boot
 // ---------------------------------------------------------------------------
 function hashView() {
-  return location.hash === "#library" ? "library" : location.hash === "#settings" ? "settings" : "chat";
+  return location.hash === "#library" ? "library" : location.hash === "#settings" ? "settings" : location.hash === "#signin" ? "signin" : "chat";
 }
 
-/** Switch between the chat (ask) view, the Library page, and Settings. */
+/** Switch between the chat (ask) view, the Library page, Settings, and Sign-in. */
 function setView(name) {
-  const library = name === "library", settingsView = name === "settings";
-  const lib = $("#library-view"), set = $("#settings-view"), scr = $("#scroller"), comp = $("#composer");
+  const library = name === "library", settingsView = name === "settings", signinView = name === "signin";
+  const lib = $("#library-view"), set = $("#settings-view"), scr = $("#scroller"), comp = $("#composer"), signin = $("#signin-view");
   if (lib) lib.hidden = !library;
   if (set) set.hidden = !settingsView;
-  if (scr) scr.hidden = library || settingsView;
-  if (comp) comp.hidden = library || settingsView;
-  $("#nav-ask")?.setAttribute("aria-current", !library && !settingsView ? "page" : "false");
+  if (signin) signin.hidden = !signinView;
+  if (scr) scr.hidden = library || settingsView || signinView;
+  if (comp) comp.hidden = library || settingsView || signinView;
+  $("#nav-ask")?.setAttribute("aria-current", !library && !settingsView && !signinView ? "page" : "false");
   $("#nav-library")?.setAttribute("aria-current", library ? "page" : "false");
   $("#nav-settings")?.setAttribute("aria-current", settingsView ? "page" : "false");
   if (library) $("#topbar-title").textContent = "Library";
   else if (settingsView) $("#topbar-title").textContent = "Settings";
+  else if (signinView) { $("#topbar-title").textContent = "Sign in"; renderSigninStatus(); }
   else if (!state.conversationId) $("#topbar-title").textContent = "New conversation";
   if (settingsView) {
-    if (state.info?.admin) loadMcpServers();
+    if (state.info?.admin) { loadMcpServers(); loadUsers(); }
     else { const note = $("#settings-admin-note"), content = $("#settings-content"); if (note) note.hidden = false; if (content) content.hidden = true; }
   }
-  if (mobile.matches && (library || settingsView)) { $(".app").classList.add("sidebar-hidden"); syncBackdrop(); }
+  if (mobile.matches && (library || settingsView || signinView)) { $(".app").classList.add("sidebar-hidden"); syncBackdrop(); }
 }
 window.addEventListener("hashchange", () => {
   setView(hashView());
@@ -1650,6 +1790,162 @@ function renderLibrary(info = state.info, filter = "") {
 }
 
 $("#library-filter-input")?.addEventListener("input", (e) => renderLibrary(state.info, e.target.value));
+
+// ---------------------------------------------------------------------------
+// Sign-in screen: login, register (pending until approved), sign out
+// ---------------------------------------------------------------------------
+function switchAuthTab(which) {
+  const login = which === "login";
+  const lf = $("#login-form"), rf = $("#register-form");
+  if (lf) lf.hidden = !login || !!state.user || !!state.info?.admin;
+  if (rf) rf.hidden = login || !!state.user || !!state.info?.admin;
+  $("#tab-login")?.setAttribute("aria-pressed", String(login));
+  $("#tab-register")?.setAttribute("aria-pressed", String(!login));
+  $("#signin-title").textContent = login ? "Sign in to ask" : "Create an account";
+}
+$("#tab-login")?.addEventListener("click", () => switchAuthTab("login"));
+$("#tab-register")?.addEventListener("click", () => switchAuthTab("register"));
+$("#sign-out")?.addEventListener("click", () => doSignOut());
+
+function showFormError(sel, msg) {
+  const el = $(sel);
+  if (!el) return;
+  el.hidden = !msg;
+  el.textContent = msg || "";
+}
+
+async function afterAuth(user) {
+  state.user = user;
+  await refreshInfo();
+  const pendingQ = store.get("rag.pending_question");
+  if (user?.status === "active" && pendingQ) {
+    store.set("rag.pending_question", null);
+    location.hash = "#/";
+    setView("chat");
+    input.value = pendingQ; autosize();
+    $("#composer").requestSubmit();
+    return;
+  }
+  location.hash = "#/";
+  setView("chat");
+  renderAccount();
+}
+
+$("#login-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  showFormError("#login-error", "");
+  const btn = $("#login-submit"); btn.disabled = true;
+  try {
+    const res = await fetch("/api/auth/login", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: $("#login-email").value.trim(), password: $("#login-password").value }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { showFormError("#login-error", errText(data, res.status)); return; }
+    $("#login-password").value = "";
+    await afterAuth(data.user);
+  } catch (err) { showFormError("#login-error", err.message); }
+  finally { btn.disabled = false; }
+});
+
+$("#register-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  showFormError("#register-error", "");
+  const btn = $("#register-submit"); btn.disabled = true;
+  try {
+    const res = await fetch("/api/auth/register", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: $("#register-name").value.trim(), email: $("#register-email").value.trim(), password: $("#register-password").value }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { showFormError("#register-error", errText(data, res.status)); return; }
+    $("#register-password").value = "";
+    await afterAuth(data.user);  // pending: lands on chat with the awaiting-approval note
+  } catch (err) { showFormError("#register-error", err.message); }
+  finally { btn.disabled = false; }
+});
+
+// ---------------------------------------------------------------------------
+// Settings: user accounts (approve sign-ups, disable, reset passwords)
+// ---------------------------------------------------------------------------
+const usersState = { users: [] };
+
+async function loadUsers() {
+  if (!state.info?.admin) return;
+  const res = await fetch("/api/admin/users");
+  if (!res.ok) return;
+  usersState.users = await res.json();
+  renderUsers();
+}
+
+function userCard(entry) {
+  const u = entry.user, usage = entry.usage;
+  const act = async (path, opts = {}) => {
+    const res = await fetch(path, { method: opts.method || "POST", headers: { "Content-Type": "application/json" }, body: opts.body ? JSON.stringify(opts.body) : undefined });
+    if (res.ok) { await loadUsers(); await refreshAuth(); }
+    else alert(errText(await res.json().catch(() => ({})), res.status));
+  };
+  const buttons = [];
+  if (u.status === "pending") {
+    buttons.push(h("button", { class: "btn btn-primary btn-sm", type: "button", onclick: () => act(`/api/admin/users/${encodeURIComponent(u.id)}/approve`) }, "Approve"));
+  }
+  if (u.status === "active") {
+    buttons.push(h("button", { class: "btn btn-sm", type: "button", onclick: () => act(`/api/admin/users/${encodeURIComponent(u.id)}/disable`) }, "Disable"));
+  }
+  if (u.status === "disabled") {
+    buttons.push(h("button", { class: "btn btn-sm", type: "button", onclick: () => act(`/api/admin/users/${encodeURIComponent(u.id)}/enable`) }, "Enable"));
+  }
+  buttons.push(h("button", { class: "btn btn-sm", type: "button", onclick: () => {
+    const pw = window.prompt(`New password for ${u.email} (at least 8 characters):`);
+    if (pw) act(`/api/admin/users/${encodeURIComponent(u.id)}/reset-password`, { body: { password: pw } });
+  } }, "Reset password"));
+  const delBtn = h("button", { class: "btn btn-sm", type: "button" }, u.status === "pending" ? "Reject" : "Delete");
+  delBtn.addEventListener("click", () => {
+    if (!delBtn.classList.contains("confirm")) {
+      delBtn.classList.add("confirm"); delBtn.textContent = "Really?";
+      setTimeout(() => { delBtn.classList.remove("confirm"); delBtn.textContent = u.status === "pending" ? "Reject" : "Delete"; }, 3000);
+      return;
+    }
+    act(`/api/admin/users/${encodeURIComponent(u.id)}`, { method: "DELETE" });
+  });
+  buttons.push(delBtn);
+  const pillClass = u.status === "active" ? "pill ok" : u.status === "pending" ? "pill" : "pill err";
+  return h("article", { class: `user-card${u.status === "pending" ? " pending" : ""}` },
+    h("div", { class: "user-head" }, h("h3", {}, u.name), h("span", { class: pillClass }, u.status)),
+    h("div", { class: "user-meta" },
+      h("span", {}, u.email),
+      h("span", {}, `signed up ${fmtWhen(u.created_at)}`),
+      u.approved_at ? h("span", {}, `approved ${fmtWhen(u.approved_at)}`) : null,
+      usage ? h("span", {}, `${usage.used}/${usage.limit} used today`) : null),
+    h("div", { class: "user-actions" }, ...buttons));
+}
+
+function renderUsers() {
+  const list = $("#users-list");
+  if (!list) return;
+  list.replaceChildren(...usersState.users.map(userCard));
+  const empty = $("#users-empty"), count = $("#users-count");
+  const pending = usersState.users.filter((e) => e.user.status === "pending").length;
+  if (empty) empty.hidden = usersState.users.length > 0;
+  if (count) count.textContent = usersState.users.length ? `${usersState.users.length} account${usersState.users.length === 1 ? "" : "s"}${pending ? ` · ${pending} pending` : ""}` : "";
+  const badge = $("#nav-pending-count");
+  if (badge) { badge.textContent = pending ? `${pending} to approve` : ""; badge.hidden = !pending; }
+  const lim = $("#users-limit");
+  if (lim && state.info) lim.textContent = String(state.info.user_daily_limit ?? 3);
+}
+
+$("#user-create-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  showFormError("#user-create-error", "");
+  const res = await fetch("/api/admin/users", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: $("#user-create-name").value.trim(), email: $("#user-create-email").value.trim(), password: $("#user-create-password").value }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) { showFormError("#user-create-error", errText(data, res.status)); return; }
+  e.target.reset();
+  await loadUsers();
+});
 
 // ---------------------------------------------------------------------------
 // Settings: external MCP servers (add / edit / remove / test)
@@ -1846,6 +2142,10 @@ $("#mcp-form")?.addEventListener("submit", async (e) => {
 async function refreshInfo() {
   const info = await (await fetch("/api/info")).json();
   state.info = info;
+  state.user = info.user ?? null;
+  if (info.public_mode === false) state.user = null;
+  renderAccount();
+  if (!info.allow_signup) { const t = $("#tab-register"); if (t) t.hidden = true; }
   state.bookBySlug = {};
   state.bookByKey = [];
   for (const b of info.books) {
@@ -1937,7 +2237,9 @@ async function boot() {
       for (const job of jobs.slice(0, 20).reverse()) new IngestCard(job.filename, job.size).attach(job.id);
     }
   }
-  if (info.admin) loadMcpServers();
+  if (info.admin) { loadMcpServers(); loadUsers(); }
+  switchAuthTab("login");
+  renderAccount();
   input.focus();
 }
 

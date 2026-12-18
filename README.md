@@ -42,8 +42,8 @@ The included `Dockerfile`, `compose.yaml`, `Caddyfile`, and `deploy/cloudformati
    docker compose logs -f caddy app
    ```
 
-5. Open the site, choose **Add a book…**, and enter the administrator token when prompted. Visitors can chat without an account; their conversations are isolated, while uploads, jobs, traces, and original PDF downloads require administrator access.
-6. Back up the host's `data/` directory and Caddy volumes. `data/` contains the PDFs, generated library generations, embedding cache, jobs, conversations, and logs.
+5. Open the site, choose **Add a book…**, and enter the administrator token when prompted. In public mode only approved accounts may ask questions: visitors create an account on the **Sign in** screen and wait for the administrator to approve it under **Settings → Users** (no email is sent; passwords are reset there too). Each approved account gets `RAG_USER_DAILY_LIMIT` (default 3) questions per UTC day, with chat and research sharing the pool; the administrator is exempt. Browsing the library and reading cited passages stays open without an account, conversations belong to the account, and uploads, jobs, traces, and original PDF downloads require administrator access.
+6. Back up the host's `data/` directory and Caddy volumes. `data/` contains the PDFs, generated library generations, embedding cache, jobs, conversations, accounts (`auth.db`), and logs.
 
 For a stronger public edge, put the host behind CloudFront/WAF in the security group and restrict the origin accordingly. The application-level administrator and rate-limit controls remain necessary behind any proxy.
 
