@@ -144,7 +144,7 @@ A server that is **enabled and has passed a test** contributes its tools to the 
 
 ## Research mode
 
-Tick **Research** next to the message box (or run `uv run rag research "question"` in the terminal), and a team of subagents works on the question until a critic judges the answer good enough:
+With **Research** ticked next to the message box (it is on by default, like **Web** and **O’Reilly titles**; untick it for a quick chat answer), or with `uv run rag research "question"` in the terminal, a team of subagents works on the question until a critic judges the answer good enough:
 
 | Agent | Does | Tools |
 |---|---|---|

@@ -2247,9 +2247,9 @@ async function boot() {
   oreillyBox.checked = store.get("rag.oreilly") !== "0";  // on by default when an O'Reilly server is configured
   oreillyBox.addEventListener("change", () => store.set("rag.oreilly", oreillyBox.checked ? "1" : "0"));
   const researchBox = $("#research-mode");
-  researchBox.checked = store.get("rag.research") === "1";
+  researchBox.checked = store.get("rag.research") !== "0";  // on by default, like Web and O'Reilly titles
   const syncResearch = () => {
-    store.set("rag.research", researchBox.checked ? "1" : null);
+    store.set("rag.research", researchBox.checked ? "1" : "0");  // keep "0": a missing key now means on
     input.placeholder = researchBox.checked ? "Research a question: a team of agents plans, searches, drafts and reviews until it's good enough…" : "Ask about anything in the books…";
   };
   researchBox.addEventListener("change", syncResearch);
