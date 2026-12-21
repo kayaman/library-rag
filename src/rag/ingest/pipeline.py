@@ -37,7 +37,7 @@ from rag.ingest.progress import Progress, printer
 EXTRACT_VERSION = 2  # 2: running heads on index pages are no longer read as terms
 
 
-def _cache_file(cache_dir: Path, pdf: Path) -> Path:
+def cache_file(cache_dir: Path, pdf: Path) -> Path:
     st = pdf.stat()
     key = hashlib.sha1(f"{EXTRACT_VERSION}|{pdf.name}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:20]
     return cache_dir / f"{pdf.stem[:40]}-{key}.json"
@@ -52,7 +52,13 @@ def _process(pdf: Path) -> tuple[dict, list[dict]]:
 def run(embed: bool = True, progress: Progress | None = None, focus: Path | None = None,
         pdf_dir: Path | None = None, index_dir: Path | None = None, library_dir: Path | None = None,
         pdfs: list[Path] | None = None, cache_dir: Path | None = None,
-        embedding_cache_dir: Path | None = None, previous_index_dir: Path | None = None) -> dict:
+        embedding_cache_dir: Path | None = None, previous_index_dir: Path | None = None,
+        slug_prefix: str = "", reserved_slugs: set[str] | frozenset[str] = frozenset()) -> dict:
+    """Build every artifact for `pdfs` into `index_dir` and `library_dir`.
+
+    `slug_prefix` and `reserved_slugs` keep new books' slugs apart from another
+    library's (an account's private books are prefixed, and avoid shared slugs).
+    """
     p = progress or Progress(printer)
     pdf_dir = pdf_dir or settings.pdf_dir
     index_dir = index_dir or settings.index_dir
@@ -71,7 +77,7 @@ def run(embed: bool = True, progress: Progress | None = None, focus: Path | None
     with p.step("extract", f"Extract text and structure ({len(pdfs)} PDFs)") as st:
         missing = []
         for pdf in pdfs:
-            cf = _cache_file(cache_dir, pdf)
+            cf = cache_file(cache_dir, pdf)
             if cf.exists():
                 d = json.loads(cf.read_text())
                 raw[pdf] = (d["book"], d["entries"])
@@ -85,7 +91,7 @@ def run(embed: bool = True, progress: Progress | None = None, focus: Path | None
             with ProcessPoolExecutor() as pool:
                 for i, (pdf, res) in enumerate(zip(missing, pool.map(_process, missing)), 1):
                     raw[pdf] = res
-                    _cache_file(cache_dir, pdf).write_text(json.dumps({"book": res[0], "entries": res[1]}))
+                    cache_file(cache_dir, pdf).write_text(json.dumps({"book": res[0], "entries": res[1]}))
                     st.progress(i, len(missing), "books")
         st.done(f"{len(pdfs) - len(missing)} books from cache, {len(missing)} extracted",
                 books=len(pdfs), from_cache=len(pdfs) - len(missing), extracted=[x.name for x in missing])
@@ -97,7 +103,7 @@ def run(embed: bool = True, progress: Progress | None = None, focus: Path | None
             for pdf, book in fresh.items():
                 ents = parse_index(pdf, book)
                 raw[pdf] = (book.to_dict(), [e.__dict__ for e in ents])
-                _cache_file(cache_dir, pdf).write_text(json.dumps({"book": raw[pdf][0], "entries": raw[pdf][1]}))
+                cache_file(cache_dir, pdf).write_text(json.dumps({"book": raw[pdf][0], "entries": raw[pdf][1]}))
                 if pdf == focus:
                     step = max(1, len(ents) // 10)
                     st.detail.update(entries=len(ents), with_pages=sum(1 for e in ents if e.pages),
@@ -115,16 +121,17 @@ def run(embed: bool = True, progress: Progress | None = None, focus: Path | None
     previous_manifest = previous_index_dir / "manifest.json" if previous_index_dir else None
     previous = json.loads(previous_manifest.read_text()) if previous_manifest and previous_manifest.exists() else {}
     existing_slugs = {b["file"]: b["slug"] for b in previous.get("books", [])}
-    reserved_slugs = set(existing_slugs.values())
+    reserved_slugs = set(existing_slugs.values()) | set(reserved_slugs)
     used_slugs: set[str] = set()
     for pdf in pdfs:
         book_d, ents = raw[pdf]
         book = Book.from_dict(book_d)
         book.file = str(pdf.relative_to(pdf_dir))
-        base = book.slug or "book"
+        base = slug_prefix + (book.slug or "book")
         if book.file in existing_slugs:
             book.slug = existing_slugs[book.file]
         else:
+            book.slug = base
             n = 2
             while book.slug in reserved_slugs or book.slug in used_slugs or not book.slug:
                 book.slug = f"{base}-{n}"

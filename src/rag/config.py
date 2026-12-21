@@ -93,6 +93,12 @@ class Settings:
     # always finishes. 0 = unlimited. On Nova Micro a chat question uses ~7k
     # tokens and a research question ~100k.
     user_daily_tokens: int = int(_env("RAG_USER_DAILY_TOKENS", "200000"))
+    # Signed-in accounts may add their own PDFs. They are private: only that
+    # account's questions search them, on top of the shared library.
+    user_book_max_mb: int = int(_env("RAG_USER_BOOK_MAX_MB", "20"))  # per PDF
+    user_library_max_mb: int = int(_env("RAG_USER_LIBRARY_MAX_MB", "200"))  # all of one account's PDFs
+    user_uploads_per_day: int = int(_env("RAG_USER_UPLOADS_PER_DAY", "10"))  # 0 = unlimited
+    user_overlay_cache: int = int(_env("RAG_USER_OVERLAY_CACHE", "4"))  # accounts' indexes kept in memory
     allow_signup: bool = _env("RAG_ALLOW_SIGNUP", "1").lower() not in ("0", "false", "no", "off")
     session_days: int = int(_env("RAG_SESSION_DAYS", "30"))
     login_attempts: int = int(_env("RAG_LOGIN_ATTEMPTS", "10"))  # failed logins per IP per 15 minutes

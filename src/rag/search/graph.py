@@ -77,7 +77,11 @@ class ConceptGraph:
         matches = self.resolve(name)
         if not matches:
             return {"found": False, "query": name}
-        key = matches[0][0]
+        return self.explore_key(matches[0][0], name, book, max_neighbors, others=[k for k, _ in matches[1:6]])
+
+    def explore_key(self, key: str, query: str, book: str | None = None, max_neighbors: int = 15,
+                    others: list[str] | None = None) -> dict:
+        """Everything about one resolved concept: coverage by book, neighbours by edge kind."""
         c = self.concepts[key]
         nbrs = self.edges.get(key, [])
         grouped: dict[str, list] = {"subtopic": [], "see_also": [], "related": []}
@@ -90,9 +94,9 @@ class ConceptGraph:
             grouped[k] = grouped[k][:max_neighbors]
         return {
             "found": True,
-            "query": name,
+            "query": query,
             "concept": {"key": key, "name": c["name"], "kind": c["kind"], "aliases": c["aliases"]},
-            "other_matches": [{"key": k, "name": self.concepts[k]["name"]} for k, _ in matches[1:6]],
+            "other_matches": [{"key": k, "name": self.concepts[k]["name"]} for k in (others or [])],
             "n_books": len(c["books"]),
             "n_sections": len(c["sections"]),
             "coverage": self._book_coverage(c, book),

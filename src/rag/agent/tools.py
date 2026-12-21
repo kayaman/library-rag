@@ -152,8 +152,25 @@ class Toolkit:
                  web: WebReader | None = None):
         self.corpus, self.bm25, self.vectors, self.graph, self.fs = corpus, bm25, vectors, graph, fs
         self.web = web
+        self.overlay = None  # an account's private books, when layered (see with_overlay)
+        self.own_books: frozenset[str] = frozenset()
         self.tools: dict[str, Tool] = {t.name: t for t in self._build()}
         self._register_external_mcp()
+
+    def with_overlay(self, overlay) -> "Toolkit":
+        """This toolkit plus one account's private books (a `rag.search.layered.Overlay`).
+
+        Every tool then searches both; this shared toolkit is left untouched."""
+        from rag.search.layered import LayeredBM25, LayeredFS, LayeredGraph, LayeredVectors, combine_corpus
+
+        offset = len(self.corpus)
+        vectors = (LayeredVectors(self.vectors, overlay.vectors, offset)
+                   if LayeredVectors.compatible(self.vectors, overlay.vectors) else self.vectors)
+        tk = Toolkit(combine_corpus(self.corpus, overlay.corpus), LayeredBM25(self.bm25, overlay.bm25, offset), vectors,
+                     LayeredGraph(self.graph, overlay.graph), LayeredFS(self.fs, overlay.fs), self.web)
+        tk.overlay = overlay
+        tk.own_books = frozenset(overlay.corpus.books)
+        return tk
 
     def _register_external_mcp(self) -> None:
         """Offer tested-and-enabled external MCP servers' tools to chat, namespaced."""

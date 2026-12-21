@@ -116,6 +116,10 @@
         <div id="account-box" hidden>
           <div class="account-name" id="account-name"></div>
           <p class="side-note" id="account-meta"></p>
+          <div class="my-books-side" id="my-books-side" hidden>
+            <button class="btn btn-block btn-sm" id="add-my-book" type="button" title="Upload a PDF of your own: only your questions search it"><svg class="ic"><use href="#i-upload"/></svg><span>Add your book…</span></button>
+            <p class="side-note" id="my-books-side-meta"></p>
+          </div>
           <button class="btn btn-block btn-sm" id="sign-out" type="button"><span>Sign out</span></button>
         </div>
         <p class="side-note" id="account-admin-note" hidden>Administrator — unlimited questions.</p>
@@ -123,8 +127,7 @@
 
       <section class="side-section admin-only" id="admin-section" hidden>
         <div class="side-label">Administrator</div>
-        <button class="btn btn-block" id="add-book" type="button" title="Upload a PDF and watch it being ingested, step by step"><svg class="ic"><use href="#i-upload"/></svg><span>Add a book…</span></button>
-        <input type="file" id="book-file" accept="application/pdf,.pdf" hidden>
+        <button class="btn btn-block" id="add-book" type="button" title="Upload a PDF to the shared library and watch it being ingested, step by step"><svg class="ic"><use href="#i-upload"/></svg><span>Add a book…</span></button>
         <a class="side-link" href="/traces" target="_blank" rel="noopener">Trace browser <svg class="ic ic-sm"><use href="#i-ext"/></svg></a>
         <div class="side-note">Server log: <code>data/logs/rag.log</code></div>
       </section>
@@ -182,6 +185,15 @@
           <p class="eyebrow">The collection</p>
           <h1 id="library-title">Library</h1>
           <p class="lede" id="library-sub">Every book below is searchable. Pick one and ask it something — or start from a question of your own.</p>
+          <section class="my-books" id="my-books" hidden aria-labelledby="my-books-title">
+            <div class="my-books-head">
+              <h2 id="my-books-title">Your books</h2>
+              <span class="my-books-usage" id="my-books-usage"></span>
+              <button class="btn btn-sm btn-primary" id="my-books-add" type="button"><svg class="ic"><use href="#i-upload"/></svg><span>Add a book…</span></button>
+            </div>
+            <p class="my-books-note" id="my-books-note">Private to you: only your questions search them, alongside the shared library.</p>
+            <ul class="my-books-list" id="my-books-list"></ul>
+          </section>
           <label class="library-filter">
             <svg class="ic"><use href="#i-search"/></svg>
             <input type="search" id="library-filter-input" placeholder="Filter by title…" aria-label="Filter books by title">
@@ -195,7 +207,7 @@
         <div class="signin-inner">
           <p class="eyebrow">Account</p>
           <h1 id="signin-title">Sign in to ask</h1>
-          <p class="lede" id="signin-sub">Sign in to ask questions of the library: each account gets a daily token budget, which resets at midnight UTC. Browsing the library and reading cited passages stays open without an account.</p>
+          <p class="lede" id="signin-sub">Sign in to ask questions of the library: each account gets a daily token budget, which resets at midnight UTC. You can also add PDFs of your own, which only your questions search. Browsing the library and reading cited passages stays open without an account.</p>
           <div class="settings-card" id="signin-status" hidden></div>
           <div class="google-signin" id="google-signin" hidden>
             <a class="btn btn-google" id="google-signin-btn" href="/api/auth/google/start">
@@ -476,6 +488,7 @@
     </div>
   </dialog>
 
+  <input type="file" id="book-file" accept="application/pdf,.pdf" hidden>
   <script type="module" src="/static/app.js"></script>
 </body>
 </html>

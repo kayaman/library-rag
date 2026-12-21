@@ -93,6 +93,21 @@ const usageMeter = (u) => {
     "aria-valuemin": "0", "aria-valuemax": String(u.limit), "aria-valuenow": String(u.remaining) },
     h("span", { class: "quota-fill", style: `width:${pct.toFixed(1)}%` }));
 };
+// An account's own books: storage used out of its quota.
+const fmtSize = (n) => !n ? "0 MB" : n >= 10 * 1048576 ? `${Math.round(n / 1048576)} MB`
+  : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
+const storageLine = (m) => `${fmtSize(m.used)} of ${fmtSize(m.limit)} used · ${m.books} book${m.books === 1 ? "" : "s"}`;
+const storageMeter = (m) => {
+  if (!m || !m.limit) return null;
+  const pct = Math.max(0, Math.min(100, (m.used / m.limit) * 100));
+  return h("span", { class: `quota-meter${pct >= 90 ? " low" : ""}`, role: "meter", "aria-label": "Storage used by your books",
+    "aria-valuemin": "0", "aria-valuemax": String(m.limit), "aria-valuenow": String(m.used) },
+    h("span", { class: "quota-fill", style: `width:${pct.toFixed(1)}%` }));
+};
+/** A signed-in, enabled account in public mode may add books of its own (private to it). */
+const canAddOwn = () => !!state.info?.my_books && !state.info?.admin && state.user?.status !== "disabled";
+/** The administrator opens any PDF; an account opens its own. */
+const canOpenPdf = (slug) => !!state.info?.admin || !!state.bookBySlug?.[slug]?.mine;
 const thread = $("#thread");
 const scroller = $("#scroller");
 const input = $("#input");
@@ -119,7 +134,7 @@ const friendlyModel = (info = state.info) =>
   : info.model || "the model";
 
 function pdfLink(slug, page, label, attrs = {}) {
-  if (state.info?.admin) return h("a", { ...attrs, href: pdfHref(slug, page), target: "_blank", rel: "noopener" }, label);
+  if (canOpenPdf(slug)) return h("a", { ...attrs, href: pdfHref(slug, page), target: "_blank", rel: "noopener" }, label);
   // Public readers can't open the PDF, but a citation is never a dead end:
   // the button opens the indexed passage for that page instead.
   return h("button", { ...attrs, type: "button", "data-cite-slug": slug, "data-cite-page": String(page), title: attrs.title || "Read this passage" }, label);
@@ -144,6 +159,11 @@ function renderAccount() {
     const meta = user.status === "disabled" ? "Account disabled" : usageLine(user.usage);
     $("#account-meta").replaceChildren(h("span", {}, meta ? `${user.email} · ${meta}` : user.email),
       user.status === "disabled" ? null : usageMeter(user.usage));
+  }
+  const mySide = $("#my-books-side");
+  if (mySide) {
+    mySide.hidden = !user || !canAddOwn();
+    if (!mySide.hidden) $("#my-books-side-meta").replaceChildren(h("span", {}, storageLine(state.info.my_books)), storageMeter(state.info.my_books));
   }
   // Sign-in screen status box + tab visibility.
   renderSigninStatus();
@@ -229,7 +249,7 @@ async function openExcerpt(slug, page) {
     const res = await fetch(`/api/books/${encodeURIComponent(slug)}/pages/${encodeURIComponent(page)}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
-    if (state.info?.admin) {
+    if (canOpenPdf(slug)) {
       foot.append(h("a", { class: "btn btn-primary btn-sm", href: pdfHref(slug, page), target: "_blank", rel: "noopener" },
         h("svg", { class: "ic" }, h("use", { href: "#i-book" })), `Open PDF p. ${page}`));
     }
@@ -1313,7 +1333,8 @@ const STEP_DETAIL = {
 };
 
 class IngestCard {
-  constructor(filename, size) {
+  constructor(filename, size, { mine = false } = {}) {
+    this.mine = mine;  // an account's own (private) book, not the shared library
     this.steps = {};
     this.jobId = null;
     this.lastSeq = 0;
@@ -1323,7 +1344,7 @@ class IngestCard {
     this.foot = h("div", { class: "ingest-foot", hidden: true });
     this.el = h("article", { class: "turn" },
       h("section", { class: "trace ingest" },
-        h("div", { class: "ingest-head" }, h("span", { class: "label" }, "Adding a book"), h("span", { class: "mono" }, filename),
+        h("div", { class: "ingest-head" }, h("span", { class: "label" }, mine ? "Adding to your books" : "Adding a book"), h("span", { class: "mono" }, filename),
           h("span", { class: "meta" }, fmtBytes(size)), this.status),
         h("div", { class: "trace-body" }, this.list, this.foot)));
     $("#empty")?.remove();
@@ -1373,9 +1394,10 @@ class IngestCard {
     try {
       const res = await fetch(`/api/jobs/${encodeURIComponent(this.jobId)}/retry`, { method: "POST" });
       const body = await res.json();
-      if (!res.ok) throw new Error(body.detail || `HTTP ${res.status}`);
+      if (!res.ok) throw new Error(errText(body, res.status));
       this.terminal = false;
       this.attach(this.jobId);
+      if (this.mine) loadMyBooks();
     } catch (e) { this.fail(`Could not retry: ${e.message}`); }
   }
 
@@ -1434,13 +1456,17 @@ class IngestCard {
       this.foot.hidden = false;
       const title = ev.book?.title || "this book";
       this.foot.replaceChildren(
-        h("div", { class: "ingest-done" }, h("b", {}, title), ` is in the library and searchable (${ev.duration_s}s).`),
+        h("div", { class: "ingest-done" }, h("b", {}, title), this.mine
+          ? ` is in your books (${ev.duration_s}s). Only your questions search it.`
+          : ` is in the library and searchable (${ev.duration_s}s).`),
         h("button", { class: "btn btn-primary btn-sm", type: "button", onclick: () => {
           input.value = `What is "${title}" about, and how is it organized?`; autosize(); input.focus();
         } }, "Ask about this book"));
       refreshInfo();
+      if (this.mine) loadMyBooks();
     } else if (ev.type === "error") {
       this.fail(ev.removed_file ? `${ev.message} The file was not added.` : ev.message);
+      if (this.mine) loadMyBooks();
     } else if (ev.type === "job" && ev.status === "error" && ev.error && this.status.textContent !== "failed") {
       this.fail(ev.error);
     }
@@ -1462,19 +1488,35 @@ async function ensureAdmin() {
   } catch { return false; }
 }
 
+/** Why this file can't be added right now, checked before any byte is sent (the server checks again). */
+function uploadProblem(file) {
+  if (!/\.pdf$/i.test(file.name) && file.type !== "application/pdf") return "Only PDF files can be added.";
+  if (state.info?.admin) return null;
+  if (state.user?.status === "disabled") return "This account is disabled.";
+  const m = state.info?.my_books;
+  if (!m) return null;
+  if (file.size > m.per_book_limit) return `This PDF is ${fmtSize(file.size)}; each book can be at most ${fmtSize(m.per_book_limit)}.`;
+  if (m.used + file.size > m.limit)
+    return `Not enough space: this PDF is ${fmtSize(file.size)} and you have ${fmtSize(Math.max(0, m.limit - m.used))} of ${fmtSize(m.limit)} left. Remove one of your books to make room.`;
+  if (m.uploads_per_day && m.uploads_today >= m.uploads_per_day) return `You can add ${m.uploads_per_day} books a day. Try again after midnight UTC.`;
+  return null;
+}
+
 async function uploadBook(file) {
   if (!file) return;
-  if (!/\.pdf$/i.test(file.name) && file.type !== "application/pdf") {
-    const card = new IngestCard(file.name, file.size);
-    card.fail("Only PDF files can be added.");
+  const mine = canAddOwn();
+  const problem = uploadProblem(file);
+  if (problem) {
+    new IngestCard(file.name, file.size, { mine }).fail(problem);
     return;
   }
-  if (!await ensureAdmin()) {
+  // Not signed in: the administrator can still add to the shared library with the token.
+  if (!mine && !await ensureAdmin()) {
     const card = new IngestCard(file.name, file.size);
-    card.fail("Administrator access is required to add a book.");
+    card.fail(state.info?.public_mode ? "Sign in to add books of your own." : "Administrator access is required to add a book.");
     return;
   }
-  const card = new IngestCard(file.name, file.size);
+  const card = new IngestCard(file.name, file.size, { mine });
   const xhr = new XMLHttpRequest();  // XHR, not fetch: it reports upload progress
   xhr.open("POST", `/api/books?filename=${encodeURIComponent(file.name)}`);
   xhr.setRequestHeader("Content-Type", "application/pdf");
@@ -1482,8 +1524,10 @@ async function uploadBook(file) {
   xhr.onload = () => {
     let body = {};
     try { body = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
-    if (xhr.status >= 200 && xhr.status < 300) { card.uploadProgress(file.size, file.size); card.attach(body.id); }
-    else card.fail(body.detail || `Upload failed (HTTP ${xhr.status}).`);
+    if (xhr.status >= 200 && xhr.status < 300) {
+      card.uploadProgress(file.size, file.size); card.attach(body.id);
+      if (mine) loadMyBooks();
+    } else card.fail(xhr.status === 413 && !body.detail ? "The file is too large." : errText(body, xhr.status));
   };
   xhr.onerror = () => card.fail("Upload failed: the server could not be reached.");
   xhr.send(file);
@@ -1493,6 +1537,7 @@ const bookInput = $("#book-file");
 $("#add-book").addEventListener("click", async () => {
   if (await ensureAdmin()) bookInput.click();
 });
+for (const id of ["#add-my-book", "#my-books-add"]) $(id)?.addEventListener("click", () => bookInput.click());
 bookInput.addEventListener("change", () => { uploadBook(bookInput.files[0]); bookInput.value = ""; });
 let dragDepth = 0;
 window.addEventListener("dragenter", (e) => { if ([...(e.dataTransfer?.types || [])].includes("Files")) { dragDepth++; document.body.classList.add("dropping"); } });
@@ -1764,6 +1809,7 @@ function bookCard(book, { detailed = false } = {}) {
     h("button", { class: "btn btn-sm", type: "button", onclick: () => askAbout(`Summarize "${book.title}".`) }, "Summarize"),
     h("button", { class: "btn btn-primary btn-sm", type: "button", onclick: () => askAbout(`What is "${book.title}" about, and how is it organized?`) }, "Ask about this book"));
   const children = [
+    book.mine ? h("span", { class: "pill ok book-badge", title: "Your book: only your questions search it" }, "Yours") : null,
     h("h3", { class: "book-title" }, book.title),
     h("p", { class: "book-meta" }, `${book.chapters} chapter${book.chapters === 1 ? "" : "s"} · ${fmtNum(book.pages)} pages`),
   ];
@@ -1782,7 +1828,7 @@ function bookCard(book, { detailed = false } = {}) {
     children.push(det);
   }
   children.push(actions);
-  return h("article", { class: "book-card" }, ...children);
+  return h("article", { class: `book-card${book.mine ? " mine" : ""}` }, ...children.filter(Boolean));
 }
 
 /** Suggested questions built from the actual catalog, so they never reference absent books. */
@@ -1814,6 +1860,97 @@ function renderLibrary(info = state.info, filter = "") {
 }
 
 $("#library-filter-input")?.addEventListener("input", (e) => renderLibrary(state.info, e.target.value));
+
+// ---------------------------------------------------------------------------
+// Your books: an account's own PDFs (private to it), from its ingestion jobs.
+// ---------------------------------------------------------------------------
+const MY_STATUS = { queued: ["Waiting", "pill"], running: ["Adding…", "pill"], done: ["Ready", "pill ok"],
+  error: ["Failed", "pill err"], removing: ["Removing…", "pill"] };
+let myBooksTimer = null;
+
+/** Fetch this account's jobs; keep polling while one is waiting, being added or being removed. */
+async function loadMyBooks() {
+  clearTimeout(myBooksTimer);
+  if (!canAddOwn()) { state.myJobs = null; renderMyBooks(); return; }
+  try {
+    const res = await fetch("/api/jobs");
+    if (!res.ok) return;
+    const jobs = await res.json();
+    const before = state.myJobs;
+    state.myJobs = jobs;
+    const changed = before && (before.length !== jobs.length ||
+      before.some((b) => jobs.find((j) => j.id === b.id)?.status !== b.status));
+    if (changed) await refreshInfo();  // a book arrived or left: catalog and storage changed
+    renderMyBooks();
+    if (jobs.some((j) => ["queued", "running", "removing"].includes(j.status))) myBooksTimer = setTimeout(loadMyBooks, 2000);
+  } catch { myBooksTimer = setTimeout(loadMyBooks, 5000); }
+}
+
+function renderMyBooks() {
+  const section = $("#my-books");
+  if (!section) return;
+  const m = state.info?.my_books;
+  section.hidden = !canAddOwn();
+  if (section.hidden) return;
+  $("#my-books-usage").replaceChildren(storageMeter(m), h("span", {}, storageLine(m)));
+  $("#my-books-note").textContent = "Private to you: only your questions search them, alongside the shared library. "
+    + `PDFs with a text layer, up to ${fmtSize(m.per_book_limit)} each and ${fmtSize(m.limit)} in all`
+    + (m.uploads_per_day ? `, ${m.uploads_per_day} a day.` : ".");
+  const jobs = state.myJobs || [];
+  $("#my-books-list").replaceChildren(...(jobs.length ? jobs.map(myBookItem)
+    : [h("li", { class: "my-books-empty" }, "No books of your own yet. Add a PDF and your questions will search it too.")]));
+}
+
+function myBookItem(job) {
+  const [label, pill] = MY_STATUS[job.status] || [job.status, "pill"];
+  const title = job.book?.title || job.filename;
+  const actions = [];
+  if (job.status === "done") actions.push(h("button", { class: "btn btn-sm", type: "button",
+    onclick: () => askAbout(`What is "${title}" about, and how is it organized?`) }, "Ask about it"));
+  if (job.status === "error") actions.push(h("button", { class: "btn btn-sm", type: "button", onclick: () => retryMyBook(job) }, "Retry"));
+  if (["queued", "done", "error"].includes(job.status)) {
+    const word = job.status === "queued" ? "Cancel" : "Remove";
+    const del = h("button", { class: "btn btn-sm btn-remove", type: "button" }, word);
+    del.addEventListener("click", () => {
+      if (!del.classList.contains("confirm")) {  // two clicks: removing deletes the PDF
+        del.classList.add("confirm"); del.textContent = `${word} — sure?`;
+        setTimeout(() => { del.classList.remove("confirm"); del.textContent = word; }, 3000);
+        return;
+      }
+      removeMyBook(job, del);
+    });
+    actions.push(del);
+  }
+  const meta = [job.book?.title ? job.filename : null, fmtSize(job.size), job.status === "error" ? job.error : null].filter(Boolean).join(" · ");
+  return h("li", { class: "my-book" },
+    h("div", { class: "my-book-head" }, h("b", { class: "my-book-title" }, title), h("span", { class: pill }, label)),
+    h("div", { class: "my-book-meta" }, meta),
+    actions.length ? h("div", { class: "my-book-actions" }, ...actions) : null);
+}
+
+function myBooksMessage(text) {
+  const note = $("#my-books-note");
+  note.textContent = text; note.classList.add("err");
+  setTimeout(() => { note.classList.remove("err"); renderMyBooks(); }, 5000);
+}
+
+async function removeMyBook(job, button) {
+  button.disabled = true;
+  try {
+    const res = await fetch(`/api/jobs/${encodeURIComponent(job.id)}`, { method: "DELETE" });
+    if (!res.ok) throw new Error(errText(await res.json().catch(() => ({})), res.status));
+  } catch (e) { myBooksMessage(`Couldn't remove “${job.book?.title || job.filename}”: ${e.message}`); }
+  await loadMyBooks();
+}
+
+async function retryMyBook(job) {
+  try {
+    const res = await fetch(`/api/jobs/${encodeURIComponent(job.id)}/retry`, { method: "POST" });
+    if (!res.ok) throw new Error(errText(await res.json().catch(() => ({})), res.status));
+    new IngestCard(job.filename, job.size, { mine: true }).attach(job.id);  // watch it again, live
+  } catch (e) { myBooksMessage(`Couldn't retry “${job.filename}”: ${e.message}`); }
+  await loadMyBooks();
+}
 
 // ---------------------------------------------------------------------------
 // Sign-in screen: login, register (ready to ask at once), sign out
@@ -2189,7 +2326,13 @@ async function refreshInfo() {
   const shelfHead = $("#shelf-head"); if (shelfHead) shelfHead.hidden = !nBooks;
   const shelf = $("#shelf"); if (shelf) shelf.replaceChildren(...info.books.slice(0, 6).map((b) => bookCard(b)));
   setText("#library-title", nBooks ? `Library — ${nBooks} book${nBooks === 1 ? "" : "s"}` : "Library");
+  setText("#library-sub", info.books.some((b) => b.mine)
+    ? "Every book below is searchable. Books marked Yours are private: only your questions search them."
+    : "Every book below is searchable. Pick one and ask it something — or start from a question of your own.");
   renderLibrary(info);
+  if (!canAddOwn()) state.myJobs = null;
+  if (canAddOwn() && !state.myJobs) loadMyBooks();
+  else renderMyBooks();
   const suggestions = suggestedQuestions(info.books);
   const exWrap = $("#examples-wrap"); if (exWrap) exWrap.hidden = !suggestions.length;
   const exEl = $("#examples");
@@ -2279,6 +2422,11 @@ async function boot() {
       const jobs = await jobsResponse.json();
       for (const job of jobs.slice(0, 20).reverse()) new IngestCard(job.filename, job.size).attach(job.id);
     }
+  } else if (canAddOwn()) {
+    // An account's finished books are listed under Library › Your books; only replay ones still in progress.
+    await loadMyBooks();
+    for (const job of (state.myJobs || []).filter((j) => j.status === "queued" || j.status === "running").reverse())
+      new IngestCard(job.filename, job.size, { mine: true }).attach(job.id);
   }
   if (info.admin) { loadMcpServers(); loadUsers(); }
   switchAuthTab("login");

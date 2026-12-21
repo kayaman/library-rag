@@ -57,6 +57,8 @@ class Corpus:
         """
         if not name:
             return None
+        if name in self.books:  # an exact slug (an account's own books have "_" in theirs)
+            return name
         key = norm_key(name).replace(" ", "-")
         if key in self.books:
             return key

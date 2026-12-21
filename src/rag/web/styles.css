@@ -318,6 +318,7 @@ button.cite { appearance: none; font: inherit; font-size: var(--t-xs); font-weig
 /* ---------------------------------------------------------------- export */
 .export { display: flex; align-items: center; gap: var(--s2); font-size: var(--t-xs); color: var(--text-3); }
 .btn-sm { min-height: 28px; padding: var(--s1) var(--s3); font-size: var(--t-sm); text-decoration: none; color: var(--text); display: inline-flex; align-items: center; }
+.btn-primary.btn-sm { color: var(--accent-ink); }
 
 /* ---------------------------------------------------------------- debug mode */
 body:not(.debug) .dbg { display: none !important; }
@@ -590,6 +591,33 @@ body.dropping::after { content: "Drop the PDF to add it to the library"; positio
 .library-filter:focus-within { border-color: var(--accent); }
 .library-filter input { flex: 1; border: 0; outline: 0; background: none; min-height: 40px; }
 .library-none { color: var(--text-3); padding: var(--s5) 0; }
+
+/* An account's own books: private to it, listed above the shared shelf. */
+.book-card.mine { border-top-color: var(--f-keyword); }
+.book-badge { align-self: flex-start; }
+.my-books { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); box-shadow: var(--shadow); padding: var(--s4); margin: 0 0 var(--s5); }
+.my-books-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); }
+.my-books-head h2 { font-family: var(--reading); font-size: var(--t-xl); margin: 0; }
+.my-books-usage { display: inline-flex; align-items: center; gap: var(--s2); font-size: var(--t-xs); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.my-books-usage .quota-meter { width: 96px; }
+.my-books-head .btn { margin-left: auto; display: inline-flex; align-items: center; gap: var(--s1); }
+.my-books-note { font-size: var(--t-sm); color: var(--text-3); margin: var(--s2) 0 var(--s3); }
+.my-books-note.err { color: var(--danger); }
+.my-books-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s2); }
+.my-book { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 2px var(--s3); padding: var(--s2) var(--s3); border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); }
+.my-book-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); min-width: 0; }
+.my-book-title { font-weight: 600; overflow-wrap: anywhere; }
+.my-book-meta { grid-column: 1; font-size: var(--t-xs); color: var(--text-3); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.my-book-actions { grid-column: 2; grid-row: 1 / span 2; display: flex; flex-wrap: wrap; gap: var(--s2); justify-content: flex-end; }
+.btn-remove.confirm { color: var(--danger); background: var(--danger-soft); border-color: var(--danger); }
+.my-books-empty { color: var(--text-3); font-size: var(--t-sm); padding: var(--s2) 0; }
+.my-books-side { margin-top: var(--s2); display: flex; flex-direction: column; gap: var(--s1); }
+.my-books-side .btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--s1); }
+@media (max-width: 760px) {
+  .my-book { grid-template-columns: 1fr; }
+  .my-book-actions { grid-column: 1; grid-row: auto; justify-content: flex-start; }
+  .my-books-head .btn { margin-left: 0; }
+}
 
 dialog.excerpt-dialog { width: min(680px, 94vw); max-height: 86vh; border: 1px solid var(--border-strong); border-radius: var(--r-lg); background: var(--surface); color: var(--text); padding: 0; box-shadow: var(--shadow); }
 dialog.excerpt-dialog::backdrop { background: rgba(20, 18, 12, .45); }

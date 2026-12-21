@@ -12,10 +12,11 @@ import os
 import re
 import secrets
 import tempfile
+import threading
 import time
 import urllib.request
 import uuid
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Callable, Literal
@@ -34,9 +35,11 @@ from rag.agent.runner import default_callbacks
 from rag.agent.tools import Toolkit
 from rag.config import settings
 from rag.export import answer_markdown, markdown_to_pdf
-from rag.ingest.jobs import MAX_UPLOAD_BYTES, JobManager, UploadError
+from rag.ingest import generations
+from rag.ingest.jobs import MAX_UPLOAD_BYTES, JobManager, UploadError, fmt_mb
 from rag.logs import setup_logging
 from rag.research.session import ResearchSession
+from rag.search.layered import Overlay
 from rag.store import Store
 from rag.text import slugify
 
@@ -46,10 +49,52 @@ RUN_ID = re.compile(r"^[0-9A-Za-z_-]{1,80}$")
 log = logging.getLogger("rag.server")
 
 
+class OverlayCache:
+    """Accounts' private-book indexes in memory, least recently used evicted first.
+
+    Each entry is (generation, Overlay, (shared toolkit, composed toolkit)): a
+    new upload changes the generation, a reloaded shared library changes the
+    toolkit, and either one makes the next request compose a fresh toolkit."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._items: OrderedDict[str, tuple] = OrderedDict()
+
+    def toolkit(self, base: Toolkit, user_id: str) -> Toolkit:
+        active = generations.user_active(user_id)
+        if active is None:
+            self.drop(user_id)
+            return base
+        overlay = None
+        with self._lock:
+            hit = self._items.get(user_id)
+            if hit is not None and hit[0] == active[0]["generation"]:
+                self._items.move_to_end(user_id)
+                overlay, (composed_on, composed) = hit[1], hit[2]
+                if composed_on is base:
+                    return composed
+        if overlay is None:
+            overlay = Overlay.load(user_id)  # outside the lock: it reads files and builds BM25
+            if overlay is None:
+                return base
+        tk = base.with_overlay(overlay)
+        with self._lock:
+            self._items[user_id] = (overlay.generation, overlay, (base, tk))
+            self._items.move_to_end(user_id)
+            while len(self._items) > max(1, settings.user_overlay_cache):
+                self._items.popitem(last=False)
+        return tk
+
+    def drop(self, user_id: str) -> None:
+        with self._lock:
+            self._items.pop(user_id, None)
+
+
 class State:
     toolkit: Toolkit
     store: Store
     jobs: JobManager
+    overlays: OverlayCache = OverlayCache()
     auth: AuthStore | None = None
     conversations: dict[str, Conversation] = {}
     ui_runs: dict[str, list[dict]] = {}  # conversation id -> [{question, effort, asked_at, events}]
@@ -172,6 +217,52 @@ def _require_active_user(request: Request) -> dict | None:
     return user
 
 
+def _reader(request: Request) -> dict | None:
+    """The signed-in, enabled account whose private books this request may read."""
+    user = _current_user(request)
+    return user if user is not None and user.get("status") != "disabled" else None
+
+
+def _toolkit_for(user: dict | None) -> Toolkit:
+    """The shared toolkit, plus this account's private books when it has any.
+    (Blocking: may load an index from disk; call it in a thread.)"""
+    if user is None:
+        return state.toolkit
+    try:
+        return state.overlays.toolkit(state.toolkit, user["id"])
+    except Exception:  # a damaged private index must not take the shared library down with it
+        log.exception("could not load the private books of %s; serving the shared library", user["id"])
+        return state.toolkit
+
+
+def _book_owner(request: Request) -> str:
+    """Whose library an upload goes to: "" (the shared library) for the administrator
+    and in local mode, else the signed-in account's own, private books."""
+    if _is_admin(request):
+        return ""
+    user = _current_user(request)
+    if user is None:
+        raise _detail_error(401, "sign_in_required", "Sign in to add your own books.")
+    if user["status"] == "disabled":
+        raise _detail_error(403, "account_disabled", "This account is disabled.")
+    return user["id"]
+
+
+def _upload_error(e: UploadError) -> HTTPException:
+    err = HTTPException(e.status, str(e))
+    if e.status == 429 and e.extra.get("resets_at"):
+        err.headers = {"Retry-After": str(max(60, int(e.extra["resets_at"] - time.time())))}
+    return err
+
+
+def _my_books(user_id: str) -> dict:
+    usage = state.jobs.usage(user_id)
+    return {"used": usage["used"], "limit": settings.user_library_max_mb * 2**20,
+            "per_book_limit": settings.user_book_max_mb * 2**20, "books": usage["books"],
+            "uploads_today": usage["uploads_today"], "uploads_per_day": settings.user_uploads_per_day,
+            "uploads_reset_at": usage["uploads_reset_at"]}
+
+
 def _check_same_origin(request: Request) -> None:
     """Reject cross-site state-changing auth calls when the browser says where it is from."""
     if request.headers.get("sec-fetch-site", "").lower() == "cross-site":
@@ -270,7 +361,7 @@ async def lifespan(app: FastAPI):
     state.toolkit = await asyncio.to_thread(Toolkit.load, log.info)
     state.auth = AuthStore(settings.data_dir / "auth.db")
     state.store = Store(settings.data_dir / "rag.db")
-    state.jobs = JobManager(on_ready=_reload_toolkit)
+    state.jobs = JobManager(on_ready=_reload_toolkit, on_user_ready=_user_books_changed)
     convs, runs = state.store.load()
     for c in convs:
         state.conversations[c["id"]] = Conversation(id=c["id"], messages=c["messages"], title=c["title"], created=c["created"], owner=c.get("owner", ""))
@@ -584,6 +675,9 @@ async def delete_user(user_id: str, request: Request):
     _check_same_origin(request)
     if not await asyncio.to_thread(state.auth.delete_user, user_id):
         raise HTTPException(404, "no such user")
+    # Their private books, index and caches go too.
+    await asyncio.to_thread(state.jobs.delete_owner, user_id)
+    state.overlays.drop(user_id)
     # Their conversations go too (in memory and on disk); the admin keeps theirs.
     for cid, conv in list(state.conversations.items()):
         if conv.owner == _user_owner({"id": user_id}):
@@ -605,6 +699,17 @@ def _reload_toolkit(log) -> dict:
     return {"books": st["books"], "chunks": st["chunks"], "bm25_vocabulary": st["bm25_vocabulary"],
             "vectors": st["vector_index"]["shape"] if st["vector_index"] else None,
             "concepts": st["graph"]["concepts"], "edges": st["graph"]["edges"]}
+
+
+def _user_books_changed(user_id: str, log) -> dict:
+    """An account's private books were rebuilt (runs in the ingest thread): load them now."""
+    state.overlays.drop(user_id)
+    tk = state.overlays.toolkit(state.toolkit, user_id)
+    if tk.overlay is None:
+        return {"books": 0}
+    ov = tk.overlay  # the same shape as the shared library's reload stats, for the account's books alone
+    return {"books": len(ov.corpus.books), "chunks": len(ov.corpus), "bm25_vocabulary": ov.bm25.vocabulary_size,
+            "vectors": list(ov.vectors.shape) if ov.vectors is not None else None, "concepts": len(ov.graph.concepts)}
 
 
 async def _reload_toolkit_now() -> None:
@@ -735,49 +840,82 @@ async def oreilly_suggestions(req: OreillySuggestionsRequest, request: Request):
 
 @app.post("/api/books", status_code=202)
 async def add_book(request: Request, filename: str = "book.pdf"):
-    """Upload a PDF (raw request body) and start adding it to the library."""
-    _require_admin(request)
+    """Upload a PDF (raw request body) and start adding it.
+
+    The administrator adds it to the shared library. A signed-in account adds it
+    to its own books, which only its questions search, within a per-book size
+    limit, a storage quota and a daily upload cap."""
+    owner = _book_owner(request)
+    if owner:
+        _check_same_origin(request)
+    limit = settings.user_book_max_mb * 2**20 if owner else MAX_UPLOAD_BYTES
+    quota = settings.user_library_max_mb * 2**20 if owner else 0
+    per_day = settings.user_uploads_per_day if owner else 0
     try:
         declared = int(request.headers.get("content-length") or 0)
     except ValueError:
         raise HTTPException(400, "invalid content length") from None
     if declared < 0:
         raise HTTPException(400, "invalid content length")
-    if declared > MAX_UPLOAD_BYTES:
-        raise HTTPException(413, f"the file is larger than {MAX_UPLOAD_BYTES // 2**20} MB")
-    settings.pdf_dir.mkdir(parents=True, exist_ok=True)
+    if declared > limit:
+        raise HTTPException(413, f"the file is larger than {fmt_mb(limit)}")
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(dir=settings.pdf_dir, prefix=".upload-", delete=False) as f:
+        if owner:  # fail before the body is streamed, not after
+            await asyncio.to_thread(state.jobs.check_room, owner, declared, quota, per_day)
+        directory = await asyncio.to_thread(state.jobs.upload_dir, owner)
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".upload-", delete=False) as f:
             temporary = Path(f.name)
             digest = hashlib.sha256()
             size = 0
             async for chunk in request.stream():
                 size += len(chunk)
-                if size > MAX_UPLOAD_BYTES:
-                    raise HTTPException(413, f"the file is larger than {MAX_UPLOAD_BYTES // 2**20} MB")
+                if size > limit:
+                    raise HTTPException(413, f"the file is larger than {fmt_mb(limit)}")
                 digest.update(chunk)
                 f.write(chunk)
             f.flush()
             os.fsync(f.fileno())
-        job = await asyncio.to_thread(state.jobs.enqueue, temporary, filename, digest.hexdigest(), size)
+        job = await asyncio.to_thread(state.jobs.enqueue, temporary, filename, digest.hexdigest(), size, owner,
+                                      max_bytes=limit, quota_bytes=quota, uploads_per_day=per_day)
     except UploadError as e:
-        raise HTTPException(409 if "already" in str(e) else 400, str(e)) from None
+        raise _upload_error(e) from None
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
     return job.summary()
 
 
+def _jobs_scope(request: Request) -> str:
+    """The administrator sees the shared library's jobs; an account sees its own."""
+    return "" if _is_admin(request) else _book_owner(request)
+
+
+async def _visible_job(request: Request, job_id: str):
+    """A job the caller may see: a shared one for the administrator, or the caller's own.
+    Anything else is 404, so another account's uploads can't even be confirmed to exist."""
+    job = await asyncio.to_thread(state.jobs.get, job_id)
+    if job is not None:
+        if job.owner == "" and _is_admin(request):
+            return job
+        user = _current_user(request)
+        if job.owner and user is not None and user["id"] == job.owner:
+            return job
+    raise HTTPException(404, "no such job")
+
+
 @app.get("/api/jobs")
 async def list_jobs(request: Request):
-    _require_admin(request)
-    return [j.summary() for j in await asyncio.to_thread(state.jobs.list)]
+    owner = _jobs_scope(request)
+    return [j.summary() for j in await asyncio.to_thread(state.jobs.list, owner)]
 
 
 @app.post("/api/jobs/{job_id}/retry", status_code=202)
 async def retry_job(job_id: str, request: Request):
-    _require_admin(request)
+    _jobs_scope(request)
+    job = await _visible_job(request, job_id)
+    if job.owner:
+        _check_same_origin(request)
     try:
         return (await asyncio.to_thread(state.jobs.retry, job_id)).summary()
     except KeyError:
@@ -786,12 +924,25 @@ async def retry_job(job_id: str, request: Request):
         raise HTTPException(409, str(e)) from None
 
 
+@app.delete("/api/jobs/{job_id}")
+async def remove_my_book(job_id: str, request: Request):
+    """Remove one of your own books (or cancel its upload). Frees its space once the
+    worker has rebuilt your index without it."""
+    owner = _book_owner(request)
+    if not owner:
+        raise HTTPException(400, "books in the shared library can't be removed here")
+    _check_same_origin(request)
+    try:
+        return (await asyncio.to_thread(state.jobs.remove, job_id, owner)).summary()
+    except KeyError:
+        raise HTTPException(404, "no such job") from None
+    except UploadError as e:
+        raise _upload_error(e) from None
+
+
 @app.get("/api/jobs/{job_id}/events")
 async def job_events(job_id: str, request: Request, after: int = 0):
-    _require_admin(request)
-    job = await asyncio.to_thread(state.jobs.get, job_id)
-    if job is None:
-        raise HTTPException(404, "no such job")
+    job = await _visible_job(request, job_id)
 
     async def stream():
         cursor = max(0, after)
@@ -804,7 +955,7 @@ async def job_events(job_id: str, request: Request, after: int = 0):
             job_now = await asyncio.to_thread(state.jobs.get, job_id)
             if job_now is None:
                 return
-            if job_now.status in ("done", "error"):
+            if job_now.status in ("done", "error", "removed"):
                 # The terminal event and status commit together. Read once more
                 # after the status check to cover a commit between the queries.
                 for seq, ev in await asyncio.to_thread(state.jobs.events_after, job_id, cursor):
@@ -822,7 +973,9 @@ async def job_events(job_id: str, request: Request, after: int = 0):
 
 @app.get("/api/info")
 async def info(request: Request):
-    tk = state.toolkit
+    reader = _reader(request)
+    tk = await asyncio.to_thread(_toolkit_for, reader)
+    my_books = await asyncio.to_thread(_my_books, reader["id"]) if reader is not None and settings.public_mode else None
     return {
         "model": settings.model,
         "provider": settings.llm_provider,
@@ -832,21 +985,24 @@ async def info(request: Request):
         "allow_signup": settings.allow_signup,
         "google_signin": settings.google_signin,
         "user_daily_tokens": settings.user_daily_tokens,
+        "my_books": my_books,
         "effort": "low" if settings.llm_provider == "bedrock" else settings.effort,
         "efforts": ("low",) if settings.llm_provider == "bedrock" else EFFORTS,
         "web_search": settings.web_search,
         "anthropic_key": bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")),
         "voyage_key": bool(os.environ.get("VOYAGE_API_KEY")),
         "stats": tk.stats(),
-        "books": [{"slug": b.slug, "title": b.title, "pages": b.page_count, "chapters": b.chapters} for b in sorted(tk.corpus.books.values(), key=lambda b: b.title)],
+        "books": [{"slug": b.slug, "title": b.title, "pages": b.page_count, "chapters": b.chapters, "mine": b.slug in tk.own_books}
+                  for b in sorted(tk.corpus.books.values(), key=lambda b: b.title)],
         "tools": [{"name": t.name, "family": t.family, "description": t.description} for t in tk.tools.values()],
     }
 
 
 @app.get("/api/books/{slug}")
-async def book_detail(slug: str):
-    """One book with its chapter outline (public: metadata and structure, never the PDF)."""
-    corpus = state.toolkit.corpus
+async def book_detail(slug: str, request: Request):
+    """One book with its chapter outline (public: metadata and structure, never the PDF).
+    An account's private books resolve for that account only."""
+    corpus = (await asyncio.to_thread(_toolkit_for, _reader(request))).corpus
     book = corpus.books.get(slug)
     if book is None:
         raise HTTPException(404, "no such book")
@@ -871,9 +1027,9 @@ async def book_detail(slug: str):
 
 
 @app.get("/api/books/{slug}/pages/{page}")
-async def book_page(slug: str, page: int):
+async def book_page(slug: str, page: int, request: Request):
     """Indexed passages on one printed/PDF page — what a citation chip opens."""
-    corpus = state.toolkit.corpus
+    corpus = (await asyncio.to_thread(_toolkit_for, _reader(request))).corpus
     book = corpus.books.get(slug)
     if book is None:
         raise HTTPException(404, "no such book")
@@ -953,6 +1109,8 @@ async def chat(req: ChatRequest, request: Request):
     counted = not _is_admin(request)
     if counted and state.active_chats >= max(1, settings.max_concurrent_chats):
         raise _too_many("the assistant is busy; try again shortly")
+    # The shared library plus the account's own books (loaded from disk on first use).
+    toolkit = await asyncio.to_thread(_toolkit_for, _reader(request))
     # Check the day's token budget only now: ownership, lock and concurrency
     # have all passed, so a rejected request is not counted as a question. Chat
     # and research share the budget; administrators (and local mode) are exempt.
@@ -975,7 +1133,6 @@ async def chat(req: ChatRequest, request: Request):
     queue: asyncio.Queue = asyncio.Queue()
     record = {"question": req.message, "effort": effort, "asked_at": time.time(), "events": [], "mode": req.mode}
     web = settings.web_search if req.web is None else req.web
-    toolkit = state.toolkit
     # Register the run now so the browser learns its index (used for export).
     runs = state.ui_runs.setdefault(conv.id, [])
     runs.append(record)
@@ -1135,6 +1292,13 @@ def _sse(obj: dict) -> str:
 
 @app.get("/pdf/{slug}")
 async def pdf(slug: str, request: Request):
+    tk = await asyncio.to_thread(_toolkit_for, _reader(request))
+    if slug in tk.own_books:  # an account may open its own PDFs
+        root = tk.overlay.pdf_root.resolve()
+        path = (root / tk.corpus.books[slug].file).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            raise HTTPException(404, "pdf not found")
+        return FileResponse(path, media_type="application/pdf")
     _require_admin(request)
     book = state.toolkit.corpus.books.get(slug)
     if not book:
