@@ -995,11 +995,13 @@ class ResearchTurn {
     this.finalMount = h("div", { class: "rs-final" });
     this.extraEl = h("div", { class: "rs-extra" });
 
-    const section = (title, body, open = false, cls = "") => h("details", { class: `rs-section ${cls}`, open }, h("summary", {}, title), body);
+    // Every section starts open so the whole team is visible working live: the plan's
+    // sub-questions flip to running/done, agents appear with live counters, reviews land.
+    const section = (title, body, open = true, cls = "") => h("details", { class: `rs-section ${cls}`, open }, h("summary", {}, title), body);
     this.cardEl = h("div", { class: "rs-card" },
       this.statusEl,
       section("Plan", this.planEl),
-      section("Choreography", h("div", {}, this.lanesEl, h("details", { class: "rs-log-wrap" }, h("summary", {}, "Event log"), this.logEl)), true),
+      section("Choreography", h("div", {}, this.lanesEl, h("details", { class: "rs-log-wrap" }, h("summary", {}, "Event log"), this.logEl))),
       section("Agents", this.agentsEl),
       section("Reviews", this.reviewsEl));
     this.el = h("article", { class: "turn research" },
