@@ -579,15 +579,20 @@ class Turn {
     this.summaryMeta = h("span", { class: "meta" });
     this.steps = h("ol", { class: "steps" });
     this.timelineEl = h("div", { class: "dbg timeline" });
-    // Provenance starts collapsed: the answer is the hero, the audit trail is one click away.
-    this.trace = h("details", { class: "trace" },
+    // A chat answer being worked out shows its steps open, above where the answer
+    // will stream, so the agent can be watched live: each LLM call and search
+    // appears as it happens. Saved answers start collapsed. Research subagents
+    // (embedded) keep their own panels and layout.
+    this.trace = h("details", { class: "trace", open: live && !embedded },
       h("summary", {}, h("span", { class: "chev" }, "▸"), this.summaryLabel, this.familyBar, this.summaryMeta),
       h("div", { class: "trace-body" }, this.steps, this.timelineEl));
     this.answerBody = h("div", { class: "md" });
     this.answerFoot = h("div", { class: "answer-foot", hidden: true });
     this.answer = h("section", { class: "answer", "aria-live": "polite" }, this.answerBody, this.answerFoot);
     this.answer.hidden = true;
-    this.el = h("article", { class: embedded ? "turn embedded" : "turn" }, embedded ? null : h("div", { class: "question" }, question), this.answer, this.trace);
+    this.el = embedded
+      ? h("article", { class: "turn embedded" }, this.answer, this.trace)
+      : h("article", { class: "turn" }, h("div", { class: "question" }, question), this.trace, this.answer);
     mount.append(this.el);
     this.renderPending = false;
   }
@@ -830,7 +835,7 @@ class Turn {
     if (subject.length < 3) return;
     const panel = h("section", { class: "oreilly-suggestions", "aria-label": "O'Reilly title suggestions" },
       h("div", { class: "side-label" }, `O'Reilly titles on “${subject}” — looking…`));
-    this.el.insertBefore(panel, this.trace);
+    this.answer.after(panel);  // right under the answer, wherever the steps sit
     try {
       const res = await fetch("/api/oreilly-suggestions", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query: subject, n_items: 5 }),
