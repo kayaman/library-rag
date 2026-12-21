@@ -96,12 +96,17 @@ const usageMeter = (u) => {
 // An account's own books: storage used out of its quota.
 const fmtSize = (n) => !n ? "0 MB" : n >= 10 * 1048576 ? `${Math.round(n / 1048576)} MB`
   : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
-const storageLine = (m) => `${fmtSize(m.used)} of ${fmtSize(m.limit)} used · ${m.books} book${m.books === 1 ? "" : "s"}`;
+const storageLine = (m) => [`${fmtSize(m.used)} of ${fmtSize(m.limit)}`,
+  m.books_limit ? `${m.books} of ${m.books_limit} books` : `${m.books} book${m.books === 1 ? "" : "s"}`,
+  m.tokens_limit ? `${fmtTokens(m.tokens)} of ${fmtTokens(m.tokens_limit)} tokens` : null].filter(Boolean).join(" · ");
+/** One meter for three limits (storage, books, text): it shows whichever is closest to full. */
 const storageMeter = (m) => {
-  if (!m || !m.limit) return null;
-  const pct = Math.max(0, Math.min(100, (m.used / m.limit) * 100));
-  return h("span", { class: `quota-meter${pct >= 90 ? " low" : ""}`, role: "meter", "aria-label": "Storage used by your books",
-    "aria-valuemin": "0", "aria-valuemax": String(m.limit), "aria-valuenow": String(m.used) },
+  if (!m) return null;
+  const parts = [[m.used, m.limit], [m.books, m.books_limit], [m.tokens, m.tokens_limit]].filter(([, max]) => max);
+  if (!parts.length) return null;
+  const pct = Math.max(0, Math.min(100, Math.max(...parts.map(([used, max]) => (used / max) * 100))));
+  return h("span", { class: `quota-meter${pct >= 90 ? " low" : ""}`, role: "meter", "aria-label": "How full your books are",
+    "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": pct.toFixed(0), title: storageLine(m) },
     h("span", { class: "quota-fill", style: `width:${pct.toFixed(1)}%` }));
 };
 /** A signed-in, enabled account in public mode may add books of its own (private to it). */
@@ -1305,7 +1310,7 @@ const kv = (pairs) => h("div", { class: "kv" }, pairs.filter(([, v]) => v != nul
 
 const STEP_DETAIL = {
   validate: (d) => kv([["title", d.title], ["author", d.author], ["pages", d.pages], ["size", d.size && fmtBytes(d.size)],
-    ["outline entries", d.outline_entries], ["back-of-book index", d.has_index ? "yes" : "not found"], ["saved as", d.file]]),
+    ["text", d.tokens != null ? `~${fmtTokens(d.tokens)} tokens` : null], ["outline entries", d.outline_entries], ["back-of-book index", d.has_index ? "yes" : "not found"], ["saved as", d.file]]),
   extract: (d) => {
     const f = d.focus;
     if (!f) return kv([["books", d.books], ["from cache", d.from_cache]]);
@@ -1496,6 +1501,8 @@ function uploadProblem(file) {
   const m = state.info?.my_books;
   if (!m) return null;
   if (file.size > m.per_book_limit) return `This PDF is ${fmtSize(file.size)}; each book can be at most ${fmtSize(m.per_book_limit)}.`;
+  if (m.books_limit && m.books >= m.books_limit)
+    return `You have ${m.books} books, the most an account can have. Remove one of your books to add another.`;
   if (m.used + file.size > m.limit)
     return `Not enough space: this PDF is ${fmtSize(file.size)} and you have ${fmtSize(Math.max(0, m.limit - m.used))} of ${fmtSize(m.limit)} left. Remove one of your books to make room.`;
   if (m.uploads_per_day && m.uploads_today >= m.uploads_per_day) return `You can add ${m.uploads_per_day} books a day. Try again after midnight UTC.`;
@@ -1894,7 +1901,9 @@ function renderMyBooks() {
   if (section.hidden) return;
   $("#my-books-usage").replaceChildren(storageMeter(m), h("span", {}, storageLine(m)));
   $("#my-books-note").textContent = "Private to you: only your questions search them, alongside the shared library. "
-    + `PDFs with a text layer, up to ${fmtSize(m.per_book_limit)} each and ${fmtSize(m.limit)} in all`
+    + `PDFs with a text layer: up to ${fmtSize(m.per_book_limit)} each`
+    + (m.books_limit ? `, ${m.books_limit} books` : "")
+    + `, ${fmtSize(m.limit)}` + (m.tokens_limit ? ` and ${fmtTokens(m.tokens_limit)} tokens of text in all (a typical book is about 150k)` : " in all")
     + (m.uploads_per_day ? `, ${m.uploads_per_day} a day.` : ".");
   const jobs = state.myJobs || [];
   $("#my-books-list").replaceChildren(...(jobs.length ? jobs.map(myBookItem)
@@ -1921,7 +1930,8 @@ function myBookItem(job) {
     });
     actions.push(del);
   }
-  const meta = [job.book?.title ? job.filename : null, fmtSize(job.size), job.status === "error" ? job.error : null].filter(Boolean).join(" · ");
+  const meta = [job.book?.title ? job.filename : null, fmtSize(job.size), job.tokens ? `~${fmtTokens(job.tokens)} tokens` : null,
+    job.status === "error" ? job.error : null].filter(Boolean).join(" · ");
   return h("li", { class: "my-book" },
     h("div", { class: "my-book-head" }, h("b", { class: "my-book-title" }, title), h("span", { class: pill }, label)),
     h("div", { class: "my-book-meta" }, meta),

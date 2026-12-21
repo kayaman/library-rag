@@ -66,9 +66,41 @@ class UploadLimit(UploadError):
     status = 429
 
 
+class BookLimit(UploadError):
+    status = 409
+
+
 def fmt_mb(n: int) -> str:
     mb = n / 2**20
     return f"{mb:.0f} MB" if mb >= 10 or mb == int(mb) else f"{mb:.1f} MB"
+
+
+def fmt_tokens(n: int) -> str:
+    """950, 7.2k, 184k, 1.2M: the same compact form as the web UI's fmtTokens."""
+    if n < 1000:
+        return str(max(0, n))
+    if n < 10_000:
+        return f"{n / 1000:.1f}".removesuffix(".0") + "k"
+    if n < 999_500:
+        return f"{round(n / 1000)}k"
+    return f"{n / 1e6:.1f}".removesuffix(".0") + "M"
+
+
+@dataclass(frozen=True)
+class Limits:
+    """What an upload may add (0 = no limit). The shared library has only the size limit."""
+
+    book_bytes: int = MAX_UPLOAD_BYTES
+    library_bytes: int = 0
+    books: int = 0
+    tokens: int = 0  # text in all of the owner's books, ~4 characters a token
+    uploads_per_day: int = 0
+
+    @classmethod
+    def for_accounts(cls) -> Limits:
+        return cls(book_bytes=settings.user_book_max_mb * 2**20, library_bytes=settings.user_library_max_mb * 2**20,
+                   books=settings.user_books_max, tokens=settings.user_library_max_tokens,
+                   uploads_per_day=settings.user_uploads_per_day)
 
 
 def utc_day_start(at: float | None = None) -> float:
@@ -89,10 +121,12 @@ class Job:
     book: dict | None = None
     error: str | None = None
     owner: str = ""  # "" = the shared library, else the user id that owns this private book
+    tokens: int = 0  # the PDF's text, measured when it is checked (counts toward the owner's limit)
 
     def summary(self) -> dict:
         return {"id": self.id, "filename": self.filename, "size": self.size, "status": self.status,
-                "created": self.created, "book": self.book, "error": self.error, "attempt": self.attempt}
+                "created": self.created, "book": self.book, "error": self.error, "attempt": self.attempt,
+                "tokens": self.tokens}
 
 
 def safe_filename(name: str) -> str:
@@ -118,7 +152,8 @@ def inspect_pdf(path: Path) -> dict:
             meta, toc = doc.metadata or {}, doc.get_toc()
             return {"title": meta.get("title") or path.stem, "author": meta.get("author") or None,
                     "pages": doc.page_count, "outline_entries": len(toc),
-                    "has_index": any(t.strip().lower() == "index" for _, t, _ in toc), "text_chars_sampled": chars}
+                    "has_index": any(t.strip().lower() == "index" for _, t, _ in toc), "text_chars_sampled": chars,
+                    "tokens": chars // 4}
     except UploadError:
         raise
     except Exception as e:
@@ -168,8 +203,11 @@ class JobManager:
                 );
                 CREATE INDEX IF NOT EXISTS job_events_job ON job_events(job_id, seq);
             """)
-            if "owner" not in {r[1] for r in db.execute("PRAGMA table_info(jobs)")}:
+            columns = {r[1] for r in db.execute("PRAGMA table_info(jobs)")}
+            if "owner" not in columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN owner TEXT NOT NULL DEFAULT ''")
+            if "tokens" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN tokens INTEGER NOT NULL DEFAULT 0")
             db.execute("CREATE INDEX IF NOT EXISTS jobs_owner ON jobs(owner, status)")
         self._recover()
         self._thread = threading.Thread(target=self._work, name="ingest-worker", daemon=True)
@@ -269,27 +307,46 @@ class JobManager:
         marks = ",".join("?" * len(HOLDS_FILE))
         used, books = db.execute(f"SELECT COALESCE(SUM(size), 0), COUNT(*) FROM jobs WHERE owner=? AND status IN ({marks})",
                                  (owner, *HOLDS_FILE)).fetchone()
+        # Only searchable books count toward the token limit; a book being checked is added then.
+        tokens = db.execute("SELECT COALESCE(SUM(tokens), 0) FROM jobs WHERE owner=? AND status='done'", (owner,)).fetchone()[0]
         day = utc_day_start()
         today = db.execute("SELECT COUNT(*) FROM jobs WHERE owner=? AND created>=?", (owner, day)).fetchone()[0]
-        return {"used": int(used), "books": int(books), "uploads_today": int(today), "uploads_reset_at": day + 86400}
+        return {"used": int(used), "books": int(books), "tokens": int(tokens),
+                "uploads_today": int(today), "uploads_reset_at": day + 86400}
 
-    def check_room(self, owner: str, size: int, quota_bytes: int, uploads_per_day: int) -> None:
+    def check_room(self, owner: str, size: int, limits: Limits) -> None:
         """Fail early, before a body is streamed, when an upload of `size` bytes can't fit.
         (enqueue checks again inside its transaction.)"""
         with self._connect() as db:
-            self._check_room(db, owner, size, quota_bytes, uploads_per_day)
+            self._check_room(db, owner, size, limits)
 
     @classmethod
-    def _check_room(cls, db, owner: str, size: int, quota_bytes: int, uploads_per_day: int) -> None:
+    def _check_room(cls, db, owner: str, size: int, limits: Limits) -> None:
         usage = cls._usage(db, owner)
-        if uploads_per_day and usage["uploads_today"] >= uploads_per_day:
-            raise UploadLimit(f"you can add {uploads_per_day} books a day; try again after midnight UTC",
+        if limits.uploads_per_day and usage["uploads_today"] >= limits.uploads_per_day:
+            raise UploadLimit(f"you can add {limits.uploads_per_day} books a day; try again after midnight UTC",
                               resets_at=usage["uploads_reset_at"])
-        if quota_bytes and usage["used"] + size > quota_bytes:
-            left = max(0, quota_bytes - usage["used"])
+        if limits.books and usage["books"] >= limits.books:
+            raise BookLimit(f"you have {usage['books']} books, the most an account can have. "
+                            "Remove a book to add another.", books=usage["books"], limit=limits.books)
+        if limits.library_bytes and usage["used"] + size > limits.library_bytes:
+            left = max(0, limits.library_bytes - usage["used"])
             raise QuotaExceeded(f"not enough space: this book is {fmt_mb(size)} and you have {fmt_mb(left)} "
-                                f"of {fmt_mb(quota_bytes)} left. Remove a book to make room.",
-                                used=usage["used"], limit=quota_bytes, size=size)
+                                f"of {fmt_mb(limits.library_bytes)} left. Remove a book to make room.",
+                                used=usage["used"], limit=limits.library_bytes, size=size)
+
+    def _take_tokens(self, job: Job, tokens: int, limit: int) -> None:
+        """Count a checked book's text toward its owner's token limit, or refuse it.
+        The single worker checks books one at a time, so the sum can't race."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            used = self._usage(db, job.owner)["tokens"]
+            if limit and used + tokens > limit:
+                raise QuotaExceeded(f"this book has about {fmt_tokens(tokens)} tokens of text and you have "
+                                    f"{fmt_tokens(max(0, limit - used))} of {fmt_tokens(limit)} left. "
+                                    "Remove a book to make room.")
+            db.execute("UPDATE jobs SET tokens=? WHERE id=?", (tokens, job.id))
+        job.tokens = tokens
 
     @staticmethod
     def _duplicate(db, owner: str, digest: str, exclude: str = "") -> str | None:
@@ -337,15 +394,16 @@ class JobManager:
             path.unlink(missing_ok=True)
 
     def enqueue(self, temporary: Path, filename: str, digest: str, size: int, owner: str = "", *,
-                max_bytes: int = MAX_UPLOAD_BYTES, quota_bytes: int = 0, uploads_per_day: int = 0) -> Job:
+                limits: Limits = Limits()) -> Job:
         """Move an uploaded PDF into place and queue it.
 
         owner "" adds it to the shared library; a user id adds it to that
-        account's private books, within `quota_bytes` of storage and
-        `uploads_per_day` uploads (0 = no limit). Limits are checked inside the
-        write transaction, so two uploads at once can't both slip past them."""
-        if size > max_bytes:
-            raise TooLarge(f"the file is larger than {fmt_mb(max_bytes)}", limit=max_bytes)
+        account's private books, within `limits` (books, storage, uploads a day;
+        the token limit is checked when the worker reads the text). They are
+        checked inside the write transaction, so two uploads at once can't both
+        slip past them."""
+        if size > limits.book_bytes:
+            raise TooLarge(f"the file is larger than {fmt_mb(limits.book_bytes)}", limit=limits.book_bytes)
         with temporary.open("rb") as f:
             if f.read(4) != b"%PDF":
                 raise UploadError("that file isn't a PDF")
@@ -363,7 +421,7 @@ class JobManager:
             if reason := self._duplicate(db, owner, digest):
                 raise DuplicateUpload(reason)
             if owner:
-                self._check_room(db, owner, size, quota_bytes, uploads_per_day)
+                self._check_room(db, owner, size, limits)
             directory.mkdir(parents=True)
             try:
                 os.replace(temporary, target)
@@ -510,6 +568,8 @@ class JobManager:
                 raise UploadError("the uploaded PDF is missing")
             with p.step("validate", "Check the PDF") as st:
                 info = inspect_pdf(path)
+                if job.owner:
+                    self._take_tokens(job, info["tokens"], Limits.for_accounts().tokens)
                 st.done(f"{info['pages']} pages, {info['outline_entries']} outline entries"
                         + ("" if info["has_index"] else ", no back-of-book index"),
                         file=path.name, size=job.size, sha256=job.digest[:16], **info)

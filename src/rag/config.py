@@ -97,6 +97,10 @@ class Settings:
     # account's questions search them, on top of the shared library.
     user_book_max_mb: int = int(_env("RAG_USER_BOOK_MAX_MB", "20"))  # per PDF
     user_library_max_mb: int = int(_env("RAG_USER_LIBRARY_MAX_MB", "200"))  # all of one account's PDFs
+    user_books_max: int = int(_env("RAG_USER_BOOKS_MAX", "10"))  # books per account
+    # Text in all of one account's books, in tokens (~4 characters each): bounds the
+    # memory its index takes and what embedding it costs. A typical book is ~150k.
+    user_library_max_tokens: int = int(_env("RAG_USER_LIBRARY_MAX_TOKENS", "2000000"))
     user_uploads_per_day: int = int(_env("RAG_USER_UPLOADS_PER_DAY", "10"))  # 0 = unlimited
     user_overlay_cache: int = int(_env("RAG_USER_OVERLAY_CACHE", "4"))  # accounts' indexes kept in memory
     allow_signup: bool = _env("RAG_ALLOW_SIGNUP", "1").lower() not in ("0", "false", "no", "off")

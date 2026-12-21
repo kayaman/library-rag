@@ -36,7 +36,7 @@ from rag.agent.tools import Toolkit
 from rag.config import settings
 from rag.export import answer_markdown, markdown_to_pdf
 from rag.ingest import generations
-from rag.ingest.jobs import MAX_UPLOAD_BYTES, JobManager, UploadError, fmt_mb
+from rag.ingest.jobs import MAX_UPLOAD_BYTES, JobManager, Limits, UploadError, fmt_mb
 from rag.logs import setup_logging
 from rag.research.session import ResearchSession
 from rag.search.layered import Overlay
@@ -256,10 +256,11 @@ def _upload_error(e: UploadError) -> HTTPException:
 
 
 def _my_books(user_id: str) -> dict:
-    usage = state.jobs.usage(user_id)
-    return {"used": usage["used"], "limit": settings.user_library_max_mb * 2**20,
-            "per_book_limit": settings.user_book_max_mb * 2**20, "books": usage["books"],
-            "uploads_today": usage["uploads_today"], "uploads_per_day": settings.user_uploads_per_day,
+    usage, limits = state.jobs.usage(user_id), Limits.for_accounts()
+    return {"used": usage["used"], "limit": limits.library_bytes, "per_book_limit": limits.book_bytes,
+            "books": usage["books"], "books_limit": limits.books,
+            "tokens": usage["tokens"], "tokens_limit": limits.tokens,
+            "uploads_today": usage["uploads_today"], "uploads_per_day": limits.uploads_per_day,
             "uploads_reset_at": usage["uploads_reset_at"]}
 
 
@@ -848,9 +849,8 @@ async def add_book(request: Request, filename: str = "book.pdf"):
     owner = _book_owner(request)
     if owner:
         _check_same_origin(request)
-    limit = settings.user_book_max_mb * 2**20 if owner else MAX_UPLOAD_BYTES
-    quota = settings.user_library_max_mb * 2**20 if owner else 0
-    per_day = settings.user_uploads_per_day if owner else 0
+    limits = Limits.for_accounts() if owner else Limits(book_bytes=MAX_UPLOAD_BYTES)
+    limit = limits.book_bytes
     try:
         declared = int(request.headers.get("content-length") or 0)
     except ValueError:
@@ -862,7 +862,7 @@ async def add_book(request: Request, filename: str = "book.pdf"):
     temporary = None
     try:
         if owner:  # fail before the body is streamed, not after
-            await asyncio.to_thread(state.jobs.check_room, owner, declared, quota, per_day)
+            await asyncio.to_thread(state.jobs.check_room, owner, declared, limits)
         directory = await asyncio.to_thread(state.jobs.upload_dir, owner)
         with tempfile.NamedTemporaryFile(dir=directory, prefix=".upload-", delete=False) as f:
             temporary = Path(f.name)
@@ -877,7 +877,7 @@ async def add_book(request: Request, filename: str = "book.pdf"):
             f.flush()
             os.fsync(f.fileno())
         job = await asyncio.to_thread(state.jobs.enqueue, temporary, filename, digest.hexdigest(), size, owner,
-                                      max_bytes=limit, quota_bytes=quota, uploads_per_day=per_day)
+                                      limits=limits)
     except UploadError as e:
         raise _upload_error(e) from None
     finally:

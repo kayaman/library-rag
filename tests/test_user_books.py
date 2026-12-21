@@ -214,7 +214,7 @@ def test_size_limit_quota_duplicates_daily_cap_and_removal(public, monkeypatch):
         assert upload(client, three, "three.pdf").status_code == 202
 
         # Daily cap: one, two and three were added today.
-        monkeypatch.setattr(server, "settings", replace(server.settings, user_uploads_per_day=3))
+        monkeypatch.setattr(jobs, "settings", replace(jobs.settings, user_uploads_per_day=3))  # limits live in the queue
         capped = upload(client, pdf_bytes("Four", "four"), "four.pdf")
         assert capped.status_code == 429 and "a day" in capped.json()["detail"]
         assert int(capped.headers["retry-after"]) >= 60
@@ -253,7 +253,7 @@ def test_queued_upload_can_be_cancelled_and_a_running_one_resumes_after_restart(
     data = pdf_bytes("Queued", "queued")
     tmp = manager.upload_dir(user) / ".upload-test"
     tmp.write_bytes(data)
-    job = manager.enqueue(tmp, "queued.pdf", hashlib.sha256(data).hexdigest(), len(data), user, quota_bytes=MB)
+    job = manager.enqueue(tmp, "queued.pdf", hashlib.sha256(data).hexdigest(), len(data), user, limits=jobs.Limits(library_bytes=MB))
     assert (generations.user_pdf_root(user) / job.path).is_file()
     assert manager.remove(job.id, user).status == "removed"
     assert not (generations.user_pdf_root(user) / job.id).exists()
@@ -351,3 +351,41 @@ def test_layered_keyword_scores_match_one_index_over_both_libraries():
            [(h.row, round(h.score, 4)) for h in combined.search("outbox", 5, rows)[0]]
     # The account's book about the outbox outranks the shared library's passing mention of it.
     assert layered.search("outbox", 1)[0][0].row >= len(shared)
+
+
+def test_book_count_and_token_limits(public, tmp_path, monkeypatch):
+    one, two, three = pdf_bytes("One", "one"), pdf_bytes("Two", "two"), pdf_bytes("Three", "three")
+    tokens = []
+    for i, data in enumerate((one, two)):
+        (tmp_path / f"m{i}.pdf").write_bytes(data)
+        tokens.append(jobs.inspect_pdf(tmp_path / f"m{i}.pdf")["tokens"])
+    limit = tokens[0] + tokens[1] - 1  # room for the first book's text, not for the second's too
+    monkeypatch.setattr(jobs, "settings", replace(jobs.settings, user_books_max=2, user_library_max_tokens=limit))
+    with TestClient(server.app) as client:
+        ada, token = sign_up(client, "ada@example.com")
+        as_user(client, token)
+        first = wait_status(server.state.jobs, upload(client, one, "one.pdf").json()["id"], "done")
+        assert first.tokens == tokens[0] > 100
+        mine = client.get("/api/info").json()["my_books"]
+        assert (mine["tokens"], mine["tokens_limit"], mine["books"], mine["books_limit"]) == (tokens[0], limit, 1, 2)
+
+        # Too much text: refused when the PDF is checked, before extraction and embedding.
+        second = upload(client, two, "two.pdf").json()["id"]
+        failed = wait_status(server.state.jobs, second, "error")
+        assert "tokens of text" in failed.error and "Remove a book" in failed.error
+        assert server.state.jobs.events_after(second)[-1][1]["step"] == "validate"
+        info = client.get("/api/info").json()
+        assert info["my_books"]["tokens"] == tokens[0]  # a refused book's text doesn't count
+        assert [b["title"] for b in info["books"] if b["mine"]] == ["One"]
+
+        # Too many books: the refused one keeps its place (its PDF stays, for a retry).
+        third = upload(client, three, "three.pdf")
+        assert third.status_code == 409 and "most an account can have" in third.json()["detail"]
+
+        # Removing the first frees its place and its text; the refused one then goes through.
+        assert client.delete(f"/api/jobs/{first.id}").status_code == 200
+        wait_status(server.state.jobs, first.id, "removed")
+        assert client.post(f"/api/jobs/{second}/retry").status_code == 202
+        wait_status(server.state.jobs, second, "done")
+        assert client.get("/api/info").json()["my_books"]["tokens"] == tokens[1]
+        assert upload(client, three, "three.pdf").status_code == 202
