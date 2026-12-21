@@ -71,7 +71,12 @@ class BM25Index:
             out[r] = all(k in text for k in keys)
         return out
 
-    def search(self, query: str, k: int = 8, rows: list[int] | None = None) -> tuple[list[KeywordHit], dict]:
+    def search(self, query: str, k: int = 8, rows: list[int] | None = None, *,
+               idf: dict[str, float] | None = None, avgdl: float | None = None) -> tuple[list[KeywordHit], dict]:
+        """`idf` and `avgdl` override this index's own collection statistics, so a
+        layer can be scored as part of a larger collection (see rag.search.layered)."""
+        idf = self.idf if idf is None else idf
+        avgdl = self.avgdl if avgdl is None else avgdl
         phrases = _PHRASE.findall(query)
         terms = list(dict.fromkeys(tokenize(query)))  # dedupe, keep order
         scores = np.zeros(self.N, dtype=np.float32)
@@ -80,8 +85,8 @@ class BM25Index:
             if t not in self.postings:
                 continue
             ids, tf = self.postings[t]
-            denom = tf + self.k1 * (1 - self.b + self.b * self.doc_len[ids] / self.avgdl)
-            s = self.idf[t] * tf * (self.k1 + 1) / denom
+            denom = tf + self.k1 * (1 - self.b + self.b * self.doc_len[ids] / avgdl)
+            s = idf[t] * tf * (self.k1 + 1) / denom
             scores[ids] += s
             contrib[t] = (ids, s)
 
@@ -106,7 +111,7 @@ class BM25Index:
         stats = {
             "query_terms": terms,
             "phrases": phrases,
-            "idf": {t: round(self.idf[t], 3) for t in terms if t in self.idf},
+            "idf": {t: round(idf[t], 3) for t in terms if t in self.postings},
             "unknown_terms": [t for t in terms if t not in self.postings],
             "matching_chunks": int(mask.sum()),
         }

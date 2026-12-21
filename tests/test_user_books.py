@@ -15,8 +15,10 @@ from rag.agent import tools
 from rag.agent.callbacks import RunResult
 from rag.agent.prompts import system_prompt
 from rag.ingest import generations, jobs, pipeline
-from rag.search.keyword import KeywordHit
-from rag.search.layered import LayeredFS, _split, merge_keyword_hits
+from rag.ingest.chunking import Chunk
+from rag.search.corpus import Corpus
+from rag.search.keyword import BM25Index, KeywordHit
+from rag.search.layered import LayeredBM25, LayeredFS, _split, combine_corpus, merge_keyword_hits
 from rag.search.structure import LibraryFS
 
 ADMIN = {"x-rag-admin": "secret-token"}
@@ -314,3 +316,38 @@ def test_a_damaged_private_index_falls_back_to_the_shared_library(public):
         server.state.overlays.drop(ada)
         info = client.get("/api/info")
         assert info.status_code == 200 and [b["title"] for b in info.json()["books"]] == ["Shared"]
+
+
+def _corpus(slug, title, texts):
+    corpus = Corpus(empty=True)
+    corpus.chunks = [Chunk(f"{slug}:{i:05d}", slug, title, 1, "Ch", ["Ch"], i + 1, i + 1, None, None, t, len(t.split()), "")
+                     for i, t in enumerate(texts)]
+    corpus.by_id = {c.id: i for i, c in enumerate(corpus.chunks)}
+    return corpus
+
+
+def test_layered_keyword_scores_match_one_index_over_both_libraries():
+    """The account's BM25 layer is scored with the statistics of both libraries
+    together, so a merged ranking is exactly what one combined index would give."""
+    filler = ["consensus and replication across nodes", "schema migrations in a monolith", "caching at the edge",
+              "team topologies and conway's law", "the strangler fig pattern", "load shedding under pressure"] * 20
+    shared = _corpus("big", "Big Book", filler + ["a short aside: the outbox table is one way to publish events"])
+    own = _corpus("my_outbox", "Outbox Notes", [
+        "the transactional outbox writes the message in the same transaction as the change",
+        "a relay polls the outbox and publishes each row to the broker, then marks it sent",
+        "consumers of the outbox relay must be idempotent: delivery is at least once",
+        "deduplication keys let consumers drop a message the outbox relay sent twice"])
+    layered = LayeredBM25(BM25Index(shared), BM25Index(own), len(shared))
+    combined = BM25Index(combine_corpus(shared, own))
+    for query in ("outbox relay idempotent", "outbox", "strangler fig", "publish events broker"):
+        got, stats = layered.search(query, k=5)
+        want, want_stats = combined.search(query, k=5)
+        assert [h.row for h in got] == [h.row for h in want], query
+        assert [round(h.score, 4) for h in got] == [round(h.score, 4) for h in want], query
+        assert stats["idf"] == want_stats["idf"], query
+    # Restricting to rows still uses the combined statistics.
+    rows = [len(shared) + 2, len(shared) - 1]
+    assert [(h.row, round(h.score, 4)) for h in layered.search("outbox", 5, rows)[0]] == \
+           [(h.row, round(h.score, 4)) for h in combined.search("outbox", 5, rows)[0]]
+    # The account's book about the outbox outranks the shared library's passing mention of it.
+    assert layered.search("outbox", 1)[0][0].row >= len(shared)

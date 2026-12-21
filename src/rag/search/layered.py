@@ -14,6 +14,7 @@ is the shared chunk count.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import chain, zip_longest
@@ -26,6 +27,7 @@ from rag.search.graph import ConceptGraph
 from rag.search.keyword import BM25Index, KeywordHit
 from rag.search.structure import LibraryFS
 from rag.search.vector import VectorHit, VectorIndex
+from rag.text import tokenize
 
 
 @dataclass
@@ -77,41 +79,52 @@ def _split(rows: list[int] | None, offset: int) -> tuple[list[int] | None, list[
 def merge_keyword_hits(shared: list[KeywordHit], own: list[KeywordHit], k: int) -> list[KeywordHit]:
     """Merge the shared library's and the account's BM25 rankings into one, best first.
 
-    Each list is already ranked, and own rows are already shifted into the
-    combined row space. The two indexes compute IDF over different collections
-    (~12k shared chunks against a few hundred of the account's), so the scores
-    are close but not strictly comparable. The options:
-
-    * raw score: trusts BM25. A term that is equally rare in both collections
-      gets a similar IDF, so this mostly does the right thing;
-    * normalized score (divide by each list's top score): each library's best
-      hit ties at 1.0, so the account's best passage is always near the top;
-    * round-robin or RRF on ranks: ignores scores and interleaves the libraries.
-
-    Raw score is the default: a passage from the account's book wins only when
-    it matches the query better.
+    Each list is already ranked and own rows are already shifted into the combined
+    row space. LayeredBM25 scores both layers with the statistics of the two
+    libraries together, so the scores compare exactly and sorting by them gives the
+    ranking one index over both libraries would.
     """
     return sorted(chain(shared, own), key=lambda h: -h.score)[:k]
 
 
 class LayeredBM25:
+    """BM25 over the shared library plus the account's books, scored as one collection.
+
+    Each index scores its own chunks, but with the IDF and average chunk length of
+    the two libraries together: df(t) and N add up across layers. Scored on its
+    own, the account's book would get a low IDF for the very terms it is about
+    ("outbox" in a book on the outbox pattern sits in most of its few hundred
+    chunks), and a passing mention in the shared library would outrank it.
+    """
+
     def __init__(self, shared: BM25Index, own: BM25Index, offset: int):
         self.shared, self.own, self.offset = shared, own, offset
+        self.N = shared.N + own.N
+        self.avgdl = float(shared.doc_len.sum() + own.doc_len.sum()) / self.N if self.N else 0.0
 
     @cached_property
     def vocabulary_size(self) -> int:
         return len(self.shared.postings.keys() | self.own.postings.keys())
+
+    def _idf(self, query: str) -> dict[str, float]:
+        idf = {}
+        for t in dict.fromkeys(tokenize(query)):
+            df = sum(len(index.postings[t][0]) for index in (self.shared, self.own) if t in index.postings)
+            if df:
+                idf[t] = math.log(1 + (self.N - df + 0.5) / (df + 0.5))
+        return idf
 
     def search(self, query: str, k: int = 8, rows: list[int] | None = None) -> tuple[list[KeywordHit], dict]:
         shared_rows, own_rows = _split(rows, self.offset)
         stats = []
         shared_hits: list[KeywordHit] = []
         own_hits: list[KeywordHit] = []
+        common = {"idf": self._idf(query), "avgdl": self.avgdl}
         if shared_rows != []:
-            shared_hits, st = self.shared.search(query, k, shared_rows)
+            shared_hits, st = self.shared.search(query, k, shared_rows, **common)
             stats.append(st)
         if own_rows != []:
-            hits, st = self.own.search(query, k, own_rows)
+            hits, st = self.own.search(query, k, own_rows, **common)
             own_hits = [KeywordHit(h.row + self.offset, h.score, h.term_scores) for h in hits]
             stats.append(st)
         return merge_keyword_hits(shared_hits, own_hits, k), _merge_keyword_stats(stats)
@@ -120,8 +133,9 @@ class LayeredBM25:
 def _merge_keyword_stats(parts: list[dict]) -> dict:
     first = parts[0]
     idf: dict[str, float] = {}
-    for st in reversed(parts):  # the shared library's IDF wins where both know a term
+    for st in parts:  # the same combined IDF in every layer; union of the terms each one knows
         idf.update(st["idf"])
+    idf = {t: idf[t] for t in first["query_terms"] if t in idf}
     unknown = [t for t in first["unknown_terms"] if all(t in st["unknown_terms"] for st in parts)]
     return {"query_terms": first["query_terms"], "phrases": first["phrases"], "idf": idf,
             "unknown_terms": unknown, "matching_chunks": sum(st["matching_chunks"] for st in parts)}
