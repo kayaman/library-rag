@@ -2,6 +2,7 @@
 
 Passwords are hashed with scrypt; sessions are random 32-byte tokens whose
 SHA-256 hashes are stored server-side, so logout/revocation is immediate.
+Accounts may instead (or also) be tied to a Google identity (its stable `sub`).
 Usage is counted per user per UTC day in the same database, so a restart
 cannot reset the daily limit.
 """
@@ -31,7 +32,8 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,
     status        TEXT NOT NULL DEFAULT 'pending',
     created_at    REAL NOT NULL,
-    approved_at   REAL
+    approved_at   REAL,
+    google_sub    TEXT
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
@@ -48,6 +50,10 @@ CREATE TABLE IF NOT EXISTS daily_usage (
 """
 
 _SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2**14, 8, 1
+# Stored instead of a hash when an account has no usable password (Google-only,
+# or a password account taken over by a verified Google email). It never
+# verifies; an administrator's password reset replaces it.
+NO_PASSWORD = "!"
 
 
 def _scrypt(password: str, salt: bytes) -> bytes:
@@ -111,6 +117,14 @@ class AuthStore:
         self.db.execute("PRAGMA foreign_keys = ON")
         with self._lock, self.db:
             self.db.executescript(SCHEMA)
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """Bring databases created before Google sign-in up to the current schema."""
+        columns = {r["name"] for r in self.db.execute("PRAGMA table_info(users)")}
+        if "google_sub" not in columns:
+            self.db.execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
+        self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub ON users(google_sub)")
 
     # --- row helpers ---------------------------------------------------------
 
@@ -119,7 +133,8 @@ class AuthStore:
         if row is None:
             return None
         return {"id": row["id"], "email": row["email"], "name": row["name"], "status": row["status"],
-                "created_at": row["created_at"], "approved_at": row["approved_at"]}
+                "created_at": row["created_at"], "approved_at": row["approved_at"],
+                "google": bool(row["google_sub"]), "password": row["password_hash"].startswith("scrypt$")}
 
     def _by_email(self, email: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM users WHERE email = ?", (normalize_email(email),)).fetchone()
@@ -169,6 +184,52 @@ class AuthStore:
         if not verify_password(password or "", row["password_hash"]):
             return None
         return self._public(row)
+
+    def google_sign_in(self, sub: str, email: str, name: str, *, allow_create: bool) -> tuple[dict | None, str]:
+        """Resolve a verified Google identity to an account.
+
+        Returns (user, outcome). Outcomes: "existing" (identity already linked),
+        "linked" (an account with this email now carries the identity),
+        "created" (a new pending account), or, with no user, "signup_closed"
+        (unknown identity while sign-up is off) and "conflict" (the email
+        belongs to an account linked to a different Google identity).
+
+        Only call this for emails Google reports as verified: linking takes over
+        a password account with the same email, and since sign-up never verified
+        that email, its password is disabled and its sessions are revoked.
+        """
+        email = normalize_email(email)
+        if not sub or not EMAIL_RE.match(email):
+            raise ValueError("a Google identity with a valid email is required")
+        name = (name or "").strip()[:80] or email.split("@", 1)[0]
+        with self._lock, self.db:
+            row = self.db.execute("SELECT * FROM users WHERE google_sub = ?", (sub,)).fetchone()
+            if row is not None:
+                return self._public(row), "existing"
+            row = self._by_email(email)
+            if row is not None:
+                if row["google_sub"]:
+                    return None, "conflict"
+                self.db.execute("UPDATE users SET google_sub = ?, password_hash = ? WHERE id = ?",
+                                (sub, NO_PASSWORD, row["id"]))
+                self.db.execute("DELETE FROM sessions WHERE user_id = ?", (row["id"],))
+                user_id, outcome = row["id"], "linked"
+            elif not allow_create:
+                return None, "signup_closed"
+            else:
+                user_id, outcome = uuid.uuid4().hex, "created"
+                self.db.execute(
+                    "INSERT INTO users(id, email, name, password_hash, status, created_at, google_sub) "
+                    "VALUES (?, ?, ?, ?, 'pending', ?, ?)",
+                    (user_id, email, name, NO_PASSWORD, time.time(), sub))
+            user = self._public(self.db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone())
+        return user, outcome
+
+    def has_google_identity(self, sub: str, email: str) -> bool:
+        """Whether signing in with this identity would reach an existing account."""
+        with self._lock:
+            return (self.db.execute("SELECT 1 FROM users WHERE google_sub = ?", (sub,)).fetchone() is not None
+                    or self._by_email(email) is not None)
 
     def set_status(self, user_id: str, status: str) -> dict | None:
         if status not in STATUSES:

@@ -3,22 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import tempfile
 import time
+import urllib.request
 import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlencode
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -332,7 +336,7 @@ class LoginRequest(BaseModel):
 def _me_payload(request: Request) -> dict:
     return {"user": _user_view(_current_user(request)), "admin": _is_admin(request),
             "public_mode": settings.public_mode, "allow_signup": settings.allow_signup,
-            "user_daily_limit": settings.user_daily_limit}
+            "user_daily_limit": settings.user_daily_limit, "google_signin": settings.google_signin}
 
 
 @app.get("/api/auth/me")
@@ -382,6 +386,130 @@ async def auth_logout(request: Request):
     await asyncio.to_thread(state.auth.revoke_session, request.cookies.get(SESSION_COOKIE, ""))
     response = JSONResponse({"ok": True})
     response.delete_cookie(SESSION_COOKIE, path="/", secure=_secure(request), httponly=True, samesite="lax")
+    return response
+
+
+# --- Sign in with Google (OAuth 2.0 authorization code flow with PKCE) ------------
+
+GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_ISSUERS = ("https://accounts.google.com", "accounts.google.com")
+OAUTH_COOKIE = "rag_oauth"
+OAUTH_COOKIE_PATH = "/api/auth/google"
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def _google_redirect_uri(request: Request) -> str:
+    """Must match an "Authorized redirect URI" of the OAuth client exactly."""
+    scheme = "https" if _secure(request) else request.url.scheme
+    return f"{scheme}://{request.url.netloc}/api/auth/google/callback"
+
+
+def _google_token_exchange(code: str, verifier: str, redirect_uri: str) -> dict:
+    """Trade the authorization code for tokens at Google's token endpoint (blocking)."""
+    body = urlencode({"code": code, "client_id": settings.google_client_id,
+                      "client_secret": settings.google_client_secret, "redirect_uri": redirect_uri,
+                      "grant_type": "authorization_code", "code_verifier": verifier}).encode()
+    req = urllib.request.Request(GOOGLE_TOKEN_URL, data=body, method="POST",
+                                 headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read())
+
+
+def _google_claims(id_token: str, nonce: str) -> dict:
+    """The ID token's claims, checked.
+
+    The token came straight from Google's token endpoint over TLS, so (OpenID
+    Connect Core 3.1.3.7) the TLS server check stands in for a signature check;
+    issuer, audience, expiry and the nonce bound to this browser are verified.
+    """
+    try:
+        payload = id_token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except (IndexError, ValueError) as e:
+        raise ValueError("malformed ID token") from e
+    if not isinstance(claims, dict):
+        raise ValueError("malformed ID token")
+    if claims.get("iss") not in GOOGLE_ISSUERS:
+        raise ValueError("ID token from an unexpected issuer")
+    if claims.get("aud") != settings.google_client_id:
+        raise ValueError("ID token issued to another client")
+    exp = claims.get("exp")
+    if not isinstance(exp, (int, float)) or exp < time.time() - 60:
+        raise ValueError("ID token expired")
+    if not isinstance(claims.get("nonce"), str) or not hmac.compare_digest(claims["nonce"], nonce):
+        raise ValueError("ID token nonce mismatch")
+    if not claims.get("sub"):
+        raise ValueError("ID token without a subject")
+    return claims
+
+
+def _auth_redirect(request: Request, query: str) -> RedirectResponse:
+    """Back to the app after the Google round trip; the one-time OAuth cookie is spent."""
+    response = RedirectResponse(f"/?{query}", status_code=303)
+    response.delete_cookie(OAUTH_COOKIE, path=OAUTH_COOKIE_PATH, secure=_secure(request), httponly=True, samesite="lax")
+    return response
+
+
+@app.get("/api/auth/google/start")
+async def google_start(request: Request):
+    if not settings.google_signin:
+        raise HTTPException(404, "Google sign-in is not configured")
+    oauth_state, verifier, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(48), secrets.token_urlsafe(24)
+    params = {"client_id": settings.google_client_id, "redirect_uri": _google_redirect_uri(request),
+              "response_type": "code", "scope": "openid email profile", "state": oauth_state, "nonce": nonce,
+              "code_challenge": _b64url(hashlib.sha256(verifier.encode()).digest()),
+              "code_challenge_method": "S256", "prompt": "select_account"}
+    response = RedirectResponse(f"{GOOGLE_AUTH_URL}?{urlencode(params)}", status_code=303)
+    # Ties the round trip to this browser (login-CSRF protection) and keeps the
+    # PKCE verifier off the URL. token_urlsafe never produces ".".
+    response.set_cookie(OAUTH_COOKIE, f"{oauth_state}.{verifier}.{nonce}", max_age=600, path=OAUTH_COOKIE_PATH,
+                        secure=_secure(request), httponly=True, samesite="lax")
+    return response
+
+
+@app.get("/api/auth/google/callback")
+async def google_callback(request: Request, code: str = "", oauth_state: str = Query("", alias="state"),
+                          error: str = ""):
+    """Google sends the browser back here. Every outcome redirects into the app:
+    `/?auth=google` on success, `/?auth_error=<code>` otherwise."""
+    if not settings.google_signin:
+        raise HTTPException(404, "Google sign-in is not configured")
+    if error:
+        return _auth_redirect(request, "auth_error=google_cancelled")
+    parts = request.cookies.get(OAUTH_COOKIE, "").split(".")
+    if len(parts) != 3 or not code or not oauth_state or not hmac.compare_digest(parts[0], oauth_state):
+        return _auth_redirect(request, "auth_error=google_state")
+    _, verifier, nonce = parts
+    try:
+        tokens = await asyncio.to_thread(_google_token_exchange, code, verifier, _google_redirect_uri(request))
+        claims = _google_claims(str(tokens.get("id_token", "")), nonce)
+    except Exception as e:  # network, Google's error responses, or a token that fails the checks
+        log.warning("Google sign-in failed: %s", e)
+        return _auth_redirect(request, "auth_error=google_failed")
+    if claims.get("email_verified") not in (True, "true") or not claims.get("email"):
+        return _auth_redirect(request, "auth_error=google_unverified")
+    sub, email, name = str(claims["sub"]), str(claims["email"]), str(claims.get("name") or "")
+    allow_create = settings.allow_signup
+    if allow_create and not await asyncio.to_thread(state.auth.has_google_identity, sub, email):
+        if not _rate_allow(request, "register-day", settings.register_attempts_per_day, 86400):
+            return _auth_redirect(request, "auth_error=too_many")
+    try:
+        user, outcome = await asyncio.to_thread(state.auth.google_sign_in, sub, email, name, allow_create=allow_create)
+    except ValueError as e:
+        log.warning("Google sign-in refused: %s", e)
+        return _auth_redirect(request, "auth_error=google_failed")
+    if user is None:  # signup_closed | conflict
+        return _auth_redirect(request, f"auth_error={outcome}")
+    if user["status"] == "disabled":
+        return _auth_redirect(request, "auth_error=account_disabled")
+    log.info("Google sign-in: %s account %s", outcome, user["id"])
+    raw = await asyncio.to_thread(state.auth.create_session, user["id"], settings.session_days)
+    response = _auth_redirect(request, "auth=google")
+    _set_session_cookie(response, request, raw)
     return response
 
 
@@ -706,6 +834,7 @@ async def info(request: Request):
         "user": _user_view(_current_user(request)),
         "public_mode": settings.public_mode,
         "allow_signup": settings.allow_signup,
+        "google_signin": settings.google_signin,
         "user_daily_limit": settings.user_daily_limit,
         "effort": "low" if settings.llm_provider == "bedrock" else settings.effort,
         "efforts": ("low",) if settings.llm_provider == "bedrock" else EFFORTS,

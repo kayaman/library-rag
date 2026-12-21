@@ -709,6 +709,17 @@ dialog.excerpt-dialog::backdrop { background: rgba(20, 18, 12, .45); }
 .signin-inner { max-width: 560px; margin: 0 auto; padding: var(--s6) var(--s5) var(--s7); display: flex; flex-direction: column; gap: var(--s4); }
 .signin-inner h1 { font-family: var(--reading); font-size: var(--t-2xl); margin: 0; }
 .auth-tabs { display: flex; gap: var(--s2); }
+.google-signin { display: flex; flex-direction: column; gap: var(--s3); }
+.btn-google { --g-bg: #fff; --g-border: #747775; --g-text: #1f1f1f;
+  background: var(--g-bg); border-color: var(--g-border); color: var(--g-text); text-decoration: none;
+  min-height: 44px; font-family: "Roboto", var(--font); font-weight: 500; }
+.btn-google:hover { border-color: var(--g-border); box-shadow: 0 1px 3px rgba(60, 64, 67, .3); }
+.btn-google:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn-google .g-logo { width: 20px; height: 20px; flex: none; }
+:root[data-theme="dark"] .btn-google { --g-bg: #131314; --g-border: #8e918f; --g-text: #e3e3e3; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .btn-google { --g-bg: #131314; --g-border: #8e918f; --g-text: #e3e3e3; } }
+.or-divider { display: flex; align-items: center; gap: var(--s3); color: var(--text-3); font-size: var(--t-xs); text-transform: uppercase; letter-spacing: .06em; }
+.or-divider::before, .or-divider::after { content: ""; flex: 1; border-top: 1px solid var(--border); }
 .auth-tabs .btn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 .auth-note { max-width: 920px; margin: 0 auto var(--s2); background: var(--surface); border: 1px solid var(--border-strong); border-left: 3px solid var(--accent); padding: var(--s2) var(--s3); border-radius: var(--r-md); font-size: var(--t-sm); color: var(--text-2); display: flex; flex-wrap: wrap; gap: var(--s2) var(--s3); align-items: center; }
 .auth-note a { font-weight: 650; }

@@ -95,6 +95,14 @@ class Settings:
     session_days: int = int(_env("RAG_SESSION_DAYS", "30"))
     login_attempts: int = int(_env("RAG_LOGIN_ATTEMPTS", "10"))  # failed logins per IP per 15 minutes
     register_attempts_per_day: int = int(_env("RAG_REGISTER_PER_DAY", "10"))
+    # "Sign in with Google" (OAuth web client from Google Cloud Console). Off
+    # unless both are set; new Google accounts still wait for approval.
+    google_client_id: str = _env("RAG_GOOGLE_CLIENT_ID", "")
+    google_client_secret: str = _env("RAG_GOOGLE_CLIENT_SECRET", "")
+
+    @property
+    def google_signin(self) -> bool:
+        return bool(self.google_client_id and self.google_client_secret)
 
     @property
     def model(self) -> str:

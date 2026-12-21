@@ -232,3 +232,192 @@ def test_admin_and_local_mode_are_exempt_from_quota(isolated, monkeypatch, fake_
     with TestClient(server.app) as client:
         assert client.get("/api/auth/me").json()["user"] is None
         assert client.post("/api/chat", json={"message": "local hello"}).status_code == 200
+
+
+# --- Google sign-in -------------------------------------------------------------
+
+import base64
+import hashlib
+import json
+import sqlite3
+from urllib.parse import parse_qs, urlparse
+
+GOOGLE = {"google_client_id": "cid.apps.googleusercontent.com", "google_client_secret": "shh"}
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def fake_id_token(claims: dict) -> str:
+    return f"{_b64url(json.dumps({'alg': 'RS256'}).encode())}.{_b64url(json.dumps(claims).encode())}.sig"
+
+
+def google_login(client, monkeypatch, *, sub="g-1", email="ada@example.com", name="Ada Lovelace",
+                 verified=True, tamper=None, callback=None):
+    """Run start → (fake) Google → callback. Returns (start response, auth query, exchange args, callback response)."""
+    start = client.get("/api/auth/google/start", follow_redirects=False)
+    assert start.status_code == 303, start.text
+    q = parse_qs(urlparse(start.headers["location"]).query)
+    claims = {"iss": "https://accounts.google.com", "aud": GOOGLE["google_client_id"], "sub": sub,
+              "email": email, "email_verified": verified, "name": name, "nonce": q["nonce"][0],
+              "iat": int(time.time()), "exp": int(time.time()) + 300}
+    claims.update(tamper or {})
+    seen = {}
+
+    def fake_exchange(code, verifier, redirect_uri):
+        seen.update(code=code, verifier=verifier, redirect_uri=redirect_uri)
+        return {"id_token": fake_id_token(claims)}
+
+    monkeypatch.setattr(server, "_google_token_exchange", fake_exchange)
+    params = callback if callback is not None else {"code": "the-code", "state": q["state"][0]}
+    res = client.get("/api/auth/google/callback", params=params, follow_redirects=False)
+    return start, q, seen, res
+
+
+def reset_server_state():
+    server.state.rate_buckets.clear()
+    server.state.login_failures.clear()
+    server.state.active_chats = 0
+
+
+def test_google_identity_creates_links_and_respects_signup(tmp_path):
+    store = AuthStore(Path(tmp_path) / "auth.db")
+    user, outcome = store.google_sign_in("g-1", "New@Example.com", "New Person", allow_create=True)
+    assert outcome == "created" and user["status"] == "pending"
+    assert user["email"] == "new@example.com" and user["google"] and not user["password"]
+    assert store.authenticate("new@example.com", "") is None  # no usable password
+
+    again, outcome = store.google_sign_in("g-1", "renamed@example.com", "Renamed", allow_create=True)
+    assert outcome == "existing" and again["id"] == user["id"] and again["email"] == "new@example.com"
+
+    # A verified Google email takes over a password account with that email: the
+    # never-verified password stops working and its sessions are revoked.
+    ada = store.register("ada@example.com", "Ada", "correct-horse-9")
+    token = store.create_session(ada["id"])
+    linked, outcome = store.google_sign_in("g-2", "ADA@example.com", "Ada G", allow_create=False)
+    assert outcome == "linked" and linked["id"] == ada["id"] and linked["google"] and not linked["password"]
+    assert store.authenticate("ada@example.com", "correct-horse-9") is None
+    assert store.user_for_token(token) is None
+    # An administrator's password reset brings password sign-in back.
+    store.reset_password(ada["id"], "another-horse-9")
+    assert store.authenticate("ada@example.com", "another-horse-9")["id"] == ada["id"]
+    assert store.get_user(ada["id"])["password"]
+
+    # The email already belongs to a different Google identity: refuse, never re-link.
+    clash, outcome = store.google_sign_in("g-9", "ada@example.com", "Impostor", allow_create=True)
+    assert clash is None and outcome == "conflict"
+    # Sign-up closed: an unknown identity is not created.
+    ghost, outcome = store.google_sign_in("g-3", "ghost@example.com", "Ghost", allow_create=False)
+    assert ghost is None and outcome == "signup_closed"
+
+
+def test_auth_db_from_before_google_sign_in_is_migrated(tmp_path):
+    path = Path(tmp_path) / "auth.db"
+    db = sqlite3.connect(path)
+    db.executescript("""
+        CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+            password_hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at REAL NOT NULL, approved_at REAL);
+    """)
+    db.execute("INSERT INTO users VALUES ('u1', 'old@example.com', 'Old', ?, 'active', 1, 1)", (hash_password("correct-horse-9"),))
+    db.commit()
+    db.close()
+    store = AuthStore(path)
+    old = store.get_user("u1")
+    assert old["status"] == "active" and old["password"] and not old["google"]
+    assert store.authenticate("old@example.com", "correct-horse-9")["id"] == "u1"
+    linked, outcome = store.google_sign_in("g-1", "old@example.com", "Old", allow_create=False)
+    assert outcome == "linked" and linked["id"] == "u1"
+
+
+def test_google_sign_in_flow(isolated, monkeypatch):
+    monkeypatch.setattr(server, "settings", public_settings(isolated, **GOOGLE))
+    reset_server_state()
+    with TestClient(server.app) as client:
+        assert client.get("/api/info").json()["google_signin"] is True
+        assert client.get("/api/auth/me").json()["google_signin"] is True
+
+        start, q, seen, res = google_login(client, monkeypatch)
+        auth_url = urlparse(start.headers["location"])
+        assert (auth_url.scheme, auth_url.netloc) == ("https", "accounts.google.com")
+        assert q["client_id"] == [GOOGLE["google_client_id"]] and q["response_type"] == ["code"]
+        assert set(q["scope"][0].split()) == {"openid", "email", "profile"}
+        assert q["redirect_uri"] == ["http://testserver/api/auth/google/callback"]
+        assert q["code_challenge_method"] == ["S256"]
+        # PKCE: the verifier sent to Google's token endpoint hashes to the challenge.
+        assert _b64url(hashlib.sha256(seen["verifier"].encode()).digest()) == q["code_challenge"][0]
+        assert seen["code"] == "the-code" and seen["redirect_uri"] == q["redirect_uri"][0]
+
+        assert res.status_code == 303 and res.headers["location"] == "/?auth=google"
+        me = client.get("/api/auth/me").json()["user"]
+        assert me["email"] == "ada@example.com" and me["name"] == "Ada Lovelace"
+        assert me["status"] == "pending" and me["google"]
+        # New Google accounts wait for approval like any other sign-up.
+        denied = client.post("/api/chat", json={"message": "hello"})
+        assert denied.status_code == 403 and denied.json()["detail"]["code"] == "awaiting_approval"
+
+        # The one-time state cookie is gone: replaying the callback fails.
+        replay = client.get("/api/auth/google/callback", params={"code": "the-code", "state": q["state"][0]},
+                            follow_redirects=False)
+        assert replay.headers["location"] == "/?auth_error=google_state"
+
+        # Signing in again later reaches the same account.
+        client.post("/api/auth/logout")
+        assert client.get("/api/auth/me").json()["user"] is None
+        *_, res = google_login(client, monkeypatch, name="Someone Else")
+        assert res.headers["location"] == "/?auth=google"
+        assert client.get("/api/auth/me").json()["user"]["id"] == me["id"]
+        assert len(server.state.auth.list_users()) == 1
+
+
+@pytest.mark.parametrize("case, kwargs, expected", [
+    ("cancelled", {"callback": {"error": "access_denied"}}, "google_cancelled"),
+    ("state mismatch", {"callback": {"code": "c", "state": "forged"}}, "google_state"),
+    ("unverified email", {"verified": False}, "google_unverified"),
+    ("wrong nonce", {"tamper": {"nonce": "other"}}, "google_failed"),
+    ("wrong audience", {"tamper": {"aud": "someone-else"}}, "google_failed"),
+    ("wrong issuer", {"tamper": {"iss": "https://evil.example"}}, "google_failed"),
+    ("expired token", {"tamper": {"exp": int(time.time()) - 3600}}, "google_failed"),
+])
+def test_google_callback_rejects_bad_responses(isolated, monkeypatch, case, kwargs, expected):
+    monkeypatch.setattr(server, "settings", public_settings(isolated, **GOOGLE))
+    reset_server_state()
+    with TestClient(server.app) as client:
+        *_, res = google_login(client, monkeypatch, **kwargs)
+        assert res.status_code == 303 and res.headers["location"] == f"/?auth_error={expected}", case
+        assert client.get("/api/auth/me").json()["user"] is None
+        assert server.state.auth.list_users() == []
+
+
+def test_google_sign_in_honours_signup_switch_and_disabled_accounts(isolated, monkeypatch):
+    monkeypatch.setattr(server, "settings", public_settings(isolated, allow_signup=False, **GOOGLE))
+    reset_server_state()
+    with TestClient(server.app) as client:
+        *_, res = google_login(client, monkeypatch)
+        assert res.headers["location"] == "/?auth_error=signup_closed"
+        assert server.state.auth.list_users() == []
+
+        # Existing accounts still get in with Google while sign-up is closed.
+        made = client.post("/api/admin/users", headers=ADMIN,
+                           json={"email": "ada@example.com", "name": "Ada", "password": "correct-horse-9"})
+        assert made.status_code in (200, 201)
+        *_, res = google_login(client, monkeypatch)
+        assert res.headers["location"] == "/?auth=google"
+        user = client.get("/api/auth/me").json()["user"]
+        assert user["status"] == "active" and user["google"]
+
+        client.post("/api/auth/logout")
+        assert client.post(f"/api/admin/users/{user['id']}/disable", headers=ADMIN).status_code == 200
+        *_, res = google_login(client, monkeypatch)
+        assert res.headers["location"] == "/?auth_error=account_disabled"
+        assert client.get("/api/auth/me").json()["user"] is None
+
+
+def test_google_sign_in_is_off_without_credentials(isolated, monkeypatch):
+    monkeypatch.setattr(server, "settings", public_settings(isolated))
+    reset_server_state()
+    with TestClient(server.app) as client:
+        assert client.get("/api/info").json()["google_signin"] is False
+        assert client.get("/api/auth/google/start", follow_redirects=False).status_code == 404
+        assert client.get("/api/auth/google/callback", params={"code": "c", "state": "s"},
+                          follow_redirects=False).status_code == 404

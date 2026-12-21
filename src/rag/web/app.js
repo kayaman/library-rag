@@ -157,6 +157,8 @@ function renderSigninStatus() {
   const box = $("#signin-status"), tabs = $("#auth-tabs");
   if (!box) return;
   const user = state.user, admin = state.info?.admin;
+  const google = $("#google-signin");
+  if (google) google.hidden = !!user || !!admin || !state.info?.google_signin;
   if (admin) {
     box.hidden = false;
     if (tabs) tabs.hidden = true;
@@ -1916,6 +1918,7 @@ function userCard(entry) {
     h("div", { class: "user-head" }, h("h3", {}, u.name), h("span", { class: pillClass }, u.status)),
     h("div", { class: "user-meta" },
       h("span", {}, u.email),
+      u.google ? h("span", { class: "pill", title: "Signs in with Google" }, u.password ? "Google + password" : "Google") : null,
       h("span", {}, `signed up ${fmtWhen(u.created_at)}`),
       u.approved_at ? h("span", {}, `approved ${fmtWhen(u.approved_at)}`) : null,
       usage ? h("span", {}, `${usage.used}/${usage.limit} used today`) : null),
@@ -2196,6 +2199,30 @@ async function refreshInfo() {
   return info;
 }
 
+const GOOGLE_ERRORS = {
+  google_cancelled: "Google sign-in was cancelled.",
+  google_state: "That Google sign-in link expired or was opened in another browser. Please try again.",
+  google_failed: "Google sign-in didn't complete. Please try again.",
+  google_unverified: "Your Google account's email address isn't verified, so it can't be used here.",
+  signup_closed: "New sign-ups are closed. Only existing accounts can sign in.",
+  conflict: "That email already belongs to an account linked to a different Google account.",
+  account_disabled: "This account is disabled. Contact the administrator.",
+  too_many: "Too many sign-ups from this address today. Try again tomorrow.",
+};
+
+/** The server redirects to `/?auth=google` or `/?auth_error=<code>` after the Google round trip. */
+async function finishGoogleRedirect() {
+  const params = new URLSearchParams(location.search);
+  const ok = params.get("auth") === "google", err = params.get("auth_error");
+  if (!ok && !err) return false;
+  history.replaceState(null, "", location.pathname);  // don't re-run on reload
+  if (ok) { await afterAuth(state.user); return true; }
+  location.hash = "#signin";
+  setView("signin");
+  showFormError("#google-error", GOOGLE_ERRORS[err] || "Google sign-in didn't complete. Please try again.");
+  return true;
+}
+
 async function boot() {
   const info = await refreshInfo();
   const st = info.stats;
@@ -2217,6 +2244,7 @@ async function boot() {
   $("#effort").replaceChildren(...info.efforts.map((e) => h("option", { value: e, selected: e === info.effort }, e)));
   $("#effort-wrap").hidden = info.efforts.length <= 1;  // a one-option select is just clutter
   setView(location.pathname === "/settings" ? "settings" : location.pathname === "/library" ? "library" : hashView());
+  await finishGoogleRedirect();
 
   const problems = [];
   if (info.provider === "anthropic" && !info.anthropic_key) problems.push("The language model is not configured yet.");
