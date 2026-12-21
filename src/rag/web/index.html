@@ -100,7 +100,7 @@
       <nav class="main-nav" aria-label="Primary">
         <a class="nav-item" id="nav-ask" href="#/"><svg class="ic"><use href="#i-chat"/></svg><span>Ask</span></a>
         <a class="nav-item" id="nav-library" href="#library"><svg class="ic"><use href="#i-library"/></svg><span>Library</span><span class="nav-count" id="nav-count" hidden></span></a>
-        <a class="nav-item" id="nav-settings" href="#settings" hidden><svg class="ic"><use href="#i-gear"/></svg><span>Settings</span><span class="nav-count" id="nav-pending-count" hidden></span></a>
+        <a class="nav-item" id="nav-settings" href="#settings" hidden><svg class="ic"><use href="#i-gear"/></svg><span>Settings</span></a>
       </nav>
 
       <button class="btn btn-primary btn-block" id="new-chat" type="button"><svg class="ic"><use href="#i-plus"/></svg><span>New chat</span></button>
@@ -195,7 +195,7 @@
         <div class="signin-inner">
           <p class="eyebrow">Account</p>
           <h1 id="signin-title">Sign in to ask</h1>
-          <p class="lede" id="signin-sub">Approved accounts can ask questions of the library — up to the daily limit set by the administrator. Browsing the library and reading cited passages stays open without an account.</p>
+          <p class="lede" id="signin-sub">Sign in to ask questions of the library: each account gets a daily token budget, which resets at midnight UTC. Browsing the library and reading cited passages stays open without an account.</p>
           <div class="settings-card" id="signin-status" hidden></div>
           <div class="google-signin" id="google-signin" hidden>
             <a class="btn btn-google" id="google-signin-btn" href="/api/auth/google/start">
@@ -228,10 +228,10 @@
             </label>
             <label class="field"><span>Password</span>
               <input class="text-input" id="register-password" type="password" required minlength="8" autocomplete="new-password">
-              <small class="field-hint">At least 8 characters. Your account stays <b>pending</b> until the administrator approves it — you’ll be signed in meanwhile so you can see its status, but asking unlocks only after approval.</small>
+              <small class="field-hint">At least 8 characters. You can ask as soon as the account is created.</small>
             </label>
             <div class="error-box" id="register-error" hidden></div>
-            <div class="form-actions"><span class="spacer"></span><button class="btn btn-primary" id="register-submit" type="submit">Request account</button></div>
+            <div class="form-actions"><span class="spacer"></span><button class="btn btn-primary" id="register-submit" type="submit">Create account</button></div>
           </form>
         </div>
       </section>
@@ -246,9 +246,9 @@
 
           <div id="settings-content">
             <h2 class="settings-sub">Users</h2>
-            <p class="muted" style="margin:0">New sign-ups wait below until you approve them. Each approved account gets <span id="users-limit">3</span> questions per day (chat and research share the pool); administrators are unlimited. There is no email service, so password resets are done from here.</p>
+            <p class="muted" style="margin:0">Anyone who signs up can ask right away. Each account gets <span id="users-limit">200k tokens</span> per UTC day, shared by chat and research (a research question uses roughly ten times a chat answer); administrators are unlimited. There is no email service, so password resets are done from here.</p>
             <form class="settings-card" id="user-create-form">
-              <h3 style="margin:0">Add an approved user</h3>
+              <h3 style="margin:0">Add a user</h3>
               <div class="field-row">
                 <label class="field"><span>Name</span><input class="text-input" id="user-create-name" required maxlength="80" autocomplete="off"></label>
                 <label class="field"><span>Email</span><input class="text-input" id="user-create-email" type="email" required autocomplete="off"></label>
@@ -259,7 +259,7 @@
             </form>
             <div class="shelf-head" style="margin-top:0"><h2>Accounts</h2><span class="muted" id="users-count"></span></div>
             <div class="user-list" id="users-list"></div>
-            <p class="muted" id="users-empty" hidden>No accounts yet. Sign-ups will appear here as pending requests.</p>
+            <p class="muted" id="users-empty" hidden>No accounts yet. Sign-ups will appear here.</p>
 
             <h2 class="settings-sub">MCP servers</h2>
             <form class="settings-card" id="mcp-form">

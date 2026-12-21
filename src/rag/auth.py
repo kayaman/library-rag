@@ -1,10 +1,11 @@
-"""Accounts, sessions and the per-day question quota (SQLite, stdlib only).
+"""Accounts, sessions and the per-day LLM token budget (SQLite, stdlib only).
 
 Passwords are hashed with scrypt; sessions are random 32-byte tokens whose
 SHA-256 hashes are stored server-side, so logout/revocation is immediate.
 Accounts may instead (or also) be tied to a Google identity (its stable `sub`).
-Usage is counted per user per UTC day in the same database, so a restart
-cannot reset the daily limit.
+Sign-up is open: a new account can ask straight away. What limits it is a
+budget of LLM tokens per UTC day, counted per call as answers are generated
+and stored in the same database, so a restart cannot reset it.
 """
 
 from __future__ import annotations
@@ -44,7 +45,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS daily_usage (
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     day     TEXT NOT NULL,
-    count   INTEGER NOT NULL DEFAULT 0,
+    count   INTEGER NOT NULL DEFAULT 0,  -- questions started
+    tokens  INTEGER NOT NULL DEFAULT 0,  -- LLM tokens used (in + out + cache, every agent)
     PRIMARY KEY (user_id, day)
 );
 """
@@ -120,11 +122,17 @@ class AuthStore:
             self._migrate()
 
     def _migrate(self) -> None:
-        """Bring databases created before Google sign-in up to the current schema."""
+        """Bring older databases up to the current schema."""
         columns = {r["name"] for r in self.db.execute("PRAGMA table_info(users)")}
         if "google_sub" not in columns:
             self.db.execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_google_sub ON users(google_sub)")
+        usage_columns = {r["name"] for r in self.db.execute("PRAGMA table_info(daily_usage)")}
+        if "tokens" not in usage_columns:
+            self.db.execute("ALTER TABLE daily_usage ADD COLUMN tokens INTEGER NOT NULL DEFAULT 0")
+        # Sign-up no longer waits for approval: let in anyone still waiting.
+        self.db.execute("UPDATE users SET status = 'active', approved_at = COALESCE(approved_at, ?) "
+                        "WHERE status = 'pending'", (time.time(),))
 
     # --- row helpers ---------------------------------------------------------
 
@@ -153,7 +161,7 @@ class AuthStore:
 
     # --- accounts --------------------------------------------------------------
 
-    def register(self, email: str, name: str, password: str, *, status: str = "pending") -> dict:
+    def register(self, email: str, name: str, password: str, *, status: str = "active") -> dict:
         email = normalize_email(email)
         name = (name or "").strip()
         if not EMAIL_RE.match(email):
@@ -190,7 +198,7 @@ class AuthStore:
 
         Returns (user, outcome). Outcomes: "existing" (identity already linked),
         "linked" (an account with this email now carries the identity),
-        "created" (a new pending account), or, with no user, "signup_closed"
+        "created" (a new, active account), or, with no user, "signup_closed"
         (unknown identity while sign-up is off) and "conflict" (the email
         belongs to an account linked to a different Google identity).
 
@@ -217,11 +225,11 @@ class AuthStore:
             elif not allow_create:
                 return None, "signup_closed"
             else:
-                user_id, outcome = uuid.uuid4().hex, "created"
+                user_id, outcome, now = uuid.uuid4().hex, "created", time.time()
                 self.db.execute(
-                    "INSERT INTO users(id, email, name, password_hash, status, created_at, google_sub) "
-                    "VALUES (?, ?, ?, ?, 'pending', ?, ?)",
-                    (user_id, email, name, NO_PASSWORD, time.time(), sub))
+                    "INSERT INTO users(id, email, name, password_hash, status, created_at, approved_at, google_sub) "
+                    "VALUES (?, ?, ?, ?, 'active', ?, ?, ?)",
+                    (user_id, email, name, NO_PASSWORD, now, now, sub))
             user = self._public(self.db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone())
         return user, outcome
 
@@ -293,32 +301,47 @@ class AuthStore:
         with self._lock, self.db:
             self.db.execute("DELETE FROM sessions WHERE token_hash = ?", (_token_hash(raw),))
 
-    # --- daily usage -------------------------------------------------------------
+    # --- daily token budget ---------------------------------------------------------
 
-    def usage(self, user_id: str, day: str | None = None) -> int:
+    def _usage_row(self, user_id: str, day: str) -> tuple[int, int]:
+        row = self.db.execute("SELECT count, tokens FROM daily_usage WHERE user_id = ? AND day = ?",
+                              (user_id, day)).fetchone()
+        return (int(row["count"]), int(row["tokens"])) if row else (0, 0)
+
+    @staticmethod
+    def _info(questions: int, tokens: int, limit: int, day: str) -> dict:
+        return {"used": tokens, "limit": limit, "remaining": max(0, limit - tokens) if limit > 0 else None,
+                "questions": questions, "resets_at": next_utc_midnight(), "day": day}
+
+    def usage_info(self, user_id: str, limit: int, day: str | None = None) -> dict:
+        """Today's token use against `limit` (0 = unlimited), plus questions asked."""
+        day = day or utc_day()
         with self._lock:
-            row = self.db.execute("SELECT count FROM daily_usage WHERE user_id = ? AND day = ?",
-                                  (user_id, day or utc_day())).fetchone()
-        return int(row[0]) if row else 0
+            questions, tokens = self._usage_row(user_id, day)
+        return self._info(questions, tokens, limit, day)
 
-    def usage_info(self, user_id: str, limit: int) -> dict:
-        used = self.usage(user_id)
-        return {"used": used, "limit": limit, "remaining": max(0, limit - used) if limit > 0 else None,
-                "resets_at": next_utc_midnight(), "day": utc_day()}
+    def start_question(self, user_id: str, limit: int, day: str | None = None) -> tuple[bool, dict]:
+        """Atomically admit one more question if today's tokens are under `limit`.
 
-    def reserve(self, user_id: str, limit: int, day: str | None = None) -> tuple[bool, dict]:
-        """Atomically consume one question slot for today. Returns (allowed, usage_info)."""
+        A question that starts under budget is never cut off: its tokens are added
+        as they are used (see add_tokens), so it may finish past the limit, and
+        the next question is then refused until the UTC day rolls over.
+        """
         day = day or utc_day()
         with self._lock, self.db:
-            row = self.db.execute("SELECT count FROM daily_usage WHERE user_id = ? AND day = ?", (user_id, day)).fetchone()
-            used = int(row[0]) if row else 0
-            if limit > 0 and used >= limit:
-                return False, {"used": used, "limit": limit, "remaining": 0,
-                               "resets_at": next_utc_midnight(), "day": day}
-            used += 1
-            self.db.execute("INSERT INTO daily_usage(user_id, day, count) VALUES (?, ?, ?) "
-                            "ON CONFLICT(user_id, day) DO UPDATE SET count = excluded.count",
-                            (user_id, day, used))
-        return True, {"used": used, "limit": limit,
-                      "remaining": max(0, limit - used) if limit > 0 else None,
-                      "resets_at": next_utc_midnight(), "day": day}
+            questions, tokens = self._usage_row(user_id, day)
+            if limit > 0 and tokens >= limit:
+                return False, self._info(questions, tokens, limit, day)
+            self.db.execute("INSERT INTO daily_usage(user_id, day, count) VALUES (?, ?, 1) "
+                            "ON CONFLICT(user_id, day) DO UPDATE SET count = count + 1", (user_id, day))
+        return True, self._info(questions + 1, tokens, limit, day)
+
+    def add_tokens(self, user_id: str, tokens: int, day: str | None = None) -> None:
+        """Charge tokens one LLM call used to the user's day."""
+        if tokens <= 0:
+            return None
+        with self._lock, self.db:
+            self.db.execute("INSERT INTO daily_usage(user_id, day, tokens) VALUES (?, ?, ?) "
+                            "ON CONFLICT(user_id, day) DO UPDATE SET tokens = tokens + excluded.tokens",
+                            (user_id, day or utc_day(), int(tokens)))
+        return None

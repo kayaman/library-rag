@@ -18,7 +18,7 @@ import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 from urllib.parse import urlencode
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -156,22 +156,18 @@ def _detail_error(status: int, code: str, message: str, **extra) -> HTTPExceptio
 
 
 def _require_active_user(request: Request) -> dict | None:
-    """Gate execution to approved accounts in public mode.
+    """Gate execution to signed-in accounts in public mode.
 
     Returns the user, or None when the caller is exempt (local mode or the
-    administrator). Anonymous → 401 sign_in_required, pending → 403
-    awaiting_approval, disabled → 403 account_disabled.
+    administrator). Anonymous → 401 sign_in_required, disabled → 403
+    account_disabled. (The daily token budget is checked when a question starts.)
     """
     if not settings.public_mode or _is_admin(request):
         return None
     user = _current_user(request)
     if user is None:
         raise _detail_error(401, "sign_in_required", "Sign in to ask questions.")
-    if user["status"] == "pending":
-        raise _detail_error(403, "awaiting_approval",
-                            "Your account is awaiting approval from the administrator. "
-                            "You can browse the library meanwhile; asking unlocks once approved.")
-    if user["status"] != "active":
+    if user["status"] == "disabled":
         raise _detail_error(403, "account_disabled", "This account is disabled.")
     return user
 
@@ -218,7 +214,7 @@ def _user_view(user: dict | None) -> dict | None:
         return None
     out = dict(user)
     if state.auth is not None:
-        out["usage"] = state.auth.usage_info(user["id"], settings.user_daily_limit)
+        out["usage"] = state.auth.usage_info(user["id"], settings.user_daily_tokens)
     return out
 
 
@@ -336,7 +332,7 @@ class LoginRequest(BaseModel):
 def _me_payload(request: Request) -> dict:
     return {"user": _user_view(_current_user(request)), "admin": _is_admin(request),
             "public_mode": settings.public_mode, "allow_signup": settings.allow_signup,
-            "user_daily_limit": settings.user_daily_limit, "google_signin": settings.google_signin}
+            "user_daily_tokens": settings.user_daily_tokens, "google_signin": settings.google_signin}
 
 
 @app.get("/api/auth/me")
@@ -526,7 +522,7 @@ class AdminResetPasswordRequest(BaseModel):
 @app.get("/api/admin/users")
 async def list_users(request: Request):
     _require_admin(request)
-    return [{"user": _user_view(u), "usage": state.auth.usage_info(u["id"], settings.user_daily_limit)}
+    return [{"user": _user_view(u), "usage": state.auth.usage_info(u["id"], settings.user_daily_tokens)}
             for u in state.auth.list_users()]
 
 
@@ -835,7 +831,7 @@ async def info(request: Request):
         "public_mode": settings.public_mode,
         "allow_signup": settings.allow_signup,
         "google_signin": settings.google_signin,
-        "user_daily_limit": settings.user_daily_limit,
+        "user_daily_tokens": settings.user_daily_tokens,
         "effort": "low" if settings.llm_provider == "bedrock" else settings.effort,
         "efforts": ("low",) if settings.llm_provider == "bedrock" else EFFORTS,
         "web_search": settings.web_search,
@@ -939,7 +935,7 @@ class ChatRequest(BaseModel):
 @app.post("/api/chat")
 async def chat(req: ChatRequest, request: Request):
     effort = "low" if settings.llm_provider == "bedrock" else (req.effort if req.effort in EFFORTS else settings.effort)
-    user = _require_active_user(request)  # public mode: only approved accounts may ask
+    user = _require_active_user(request)  # public mode: only signed-in accounts may ask
     if not _is_admin(request):
         if not _rate_allow(request, "chat-minute", settings.chat_requests_per_minute, 60):
             raise _too_many("too many questions; wait a minute and try again")
@@ -957,15 +953,15 @@ async def chat(req: ChatRequest, request: Request):
     counted = not _is_admin(request)
     if counted and state.active_chats >= max(1, settings.max_concurrent_chats):
         raise _too_many("the assistant is busy; try again shortly")
-    # Reserve the daily slot only now: ownership, lock and concurrency have all
-    # passed, so rejected requests do not burn a question. Chat and research
-    # share this one pool; administrators (and local mode) are exempt.
-    if user is not None and settings.user_daily_limit > 0:
-        allowed, usage = await asyncio.to_thread(state.auth.reserve, user["id"], settings.user_daily_limit)
+    # Check the day's token budget only now: ownership, lock and concurrency
+    # have all passed, so a rejected request is not counted as a question. Chat
+    # and research share the budget; administrators (and local mode) are exempt.
+    if user is not None:
+        allowed, usage = await asyncio.to_thread(state.auth.start_question, user["id"], settings.user_daily_tokens)
         if not allowed:
             err = _detail_error(429, "daily_limit_reached",
-                                f"Daily question limit reached ({usage['limit']} per day). "
-                                f"Questions reset at {time.strftime('%H:%M UTC', time.gmtime(usage['resets_at']))}.",
+                                f"Daily token limit reached ({usage['used']:,} of {usage['limit']:,} tokens used). "
+                                f"It resets at {time.strftime('%H:%M UTC', time.gmtime(usage['resets_at']))}.",
                                 used=usage["used"], limit=usage["limit"], remaining=0, resets_at=usage["resets_at"])
             err.headers = {"Retry-After": str(max(60, int(usage["resets_at"] - time.time())))}
             raise err
@@ -988,7 +984,7 @@ async def chat(req: ChatRequest, request: Request):
     async def run():
         async with lock:
             try:
-                sink = lambda ev: _record(record["events"], ev)  # noqa: E731
+                sink = _run_sink(record, user)
                 if req.mode == "research":
                     root = StreamingCallback(queue, sink=sink)
                     session = ResearchSession(
@@ -1090,6 +1086,29 @@ async def get_trace(run_id: str, request: Request):
         raise HTTPException(404, "no such trace")
     lines = (await asyncio.to_thread(path.read_text)).splitlines()
     return {"run_id": run_id, "events": [json.loads(line) for line in lines if line.strip()]}
+
+
+def _llm_tokens(ev: dict) -> int:
+    """Tokens one LLM call used: input, output and cache, as the budget counts them."""
+    u = ev.get("usage") or {}
+    return sum(int(u.get(k) or 0) for k in ("input_tokens", "output_tokens",
+                                             "cache_read_input_tokens", "cache_creation_input_tokens"))
+
+
+def _run_sink(record: dict, user: dict | None) -> Callable[[dict], None]:
+    """Record every event of a run, charging each LLM call's tokens to the asker's day.
+
+    Charged per call as it ends, not once at the end, so a run that is cut off
+    or fails midway still counts what it used. Every research agent shares it.
+    """
+    def sink(ev: dict) -> None:
+        _record(record["events"], ev)
+        if user is not None and ev.get("type") == "llm_end":
+            try:
+                state.auth.add_tokens(user["id"], _llm_tokens(ev))
+            except Exception:
+                log.exception("could not charge tokens to user %s", user["id"])
+    return sink
 
 
 def _record(events: list[dict], ev: dict) -> None:

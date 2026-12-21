@@ -723,10 +723,15 @@ dialog.excerpt-dialog::backdrop { background: rgba(20, 18, 12, .45); }
 .auth-tabs .btn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 .auth-note { max-width: 920px; margin: 0 auto var(--s2); background: var(--surface); border: 1px solid var(--border-strong); border-left: 3px solid var(--accent); padding: var(--s2) var(--s3); border-radius: var(--r-md); font-size: var(--t-sm); color: var(--text-2); display: flex; flex-wrap: wrap; gap: var(--s2) var(--s3); align-items: center; }
 .auth-note a { font-weight: 650; }
+/* Daily token budget left: full at the start of the day, empty when spent. */
+.quota-meter { display: inline-block; width: 72px; height: 6px; border-radius: 3px; background: var(--border-strong); overflow: hidden; vertical-align: middle; flex: none; }
+.quota-fill { display: block; height: 100%; background: var(--accent); border-radius: inherit; transition: width .4s ease; }
+.quota-meter.low .quota-fill { background: var(--f-keyword); }
+.side-note .quota-meter { display: block; width: 100%; margin-top: 6px; }
+@media (prefers-reduced-motion: reduce) { .quota-fill { transition: none; } }
 .settings-sub { font-size: var(--t-xl); margin: var(--s3) 0 0; }
 .user-list { display: flex; flex-direction: column; gap: var(--s3); }
 .user-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-lg); box-shadow: var(--shadow); padding: var(--s3) var(--s4); display: flex; flex-direction: column; gap: var(--s2); }
-.user-card.pending { border-left: 3px solid var(--f-keyword); }
 .user-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); }
 .user-head h3 { margin: 0; font-size: var(--t-md); }
 .user-meta { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s3); font-size: var(--t-xs); color: var(--text-3); font-variant-numeric: tabular-nums; }

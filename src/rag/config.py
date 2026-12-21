@@ -87,16 +87,18 @@ class Settings:
     chat_requests_per_day: int = int(_env("RAG_CHAT_PER_DAY", "60"))
     research_requests_per_day: int = int(_env("RAG_RESEARCH_PER_DAY", "3"))
     max_concurrent_chats: int = int(_env("RAG_MAX_CONCURRENT_CHATS", "2"))
-    # Accounts (public mode): sign-up needs administrator approval; each approved
-    # account may ask RAG_USER_DAILY_LIMIT questions per UTC day (chat + research
-    # share the pool). 0 = unlimited.
-    user_daily_limit: int = int(_env("RAG_USER_DAILY_LIMIT", "3"))
+    # Accounts (public mode): anyone who signs in may ask, within a budget of
+    # RAG_USER_DAILY_TOKENS LLM tokens per UTC day (input + output + cache, every
+    # agent; chat and research share it). A question that starts under budget
+    # always finishes. 0 = unlimited. On Nova Micro a chat question uses ~7k
+    # tokens and a research question ~100k.
+    user_daily_tokens: int = int(_env("RAG_USER_DAILY_TOKENS", "200000"))
     allow_signup: bool = _env("RAG_ALLOW_SIGNUP", "1").lower() not in ("0", "false", "no", "off")
     session_days: int = int(_env("RAG_SESSION_DAYS", "30"))
     login_attempts: int = int(_env("RAG_LOGIN_ATTEMPTS", "10"))  # failed logins per IP per 15 minutes
     register_attempts_per_day: int = int(_env("RAG_REGISTER_PER_DAY", "10"))
     # "Sign in with Google" (OAuth web client from Google Cloud Console). Off
-    # unless both are set; new Google accounts still wait for approval.
+    # unless both are set.
     google_client_id: str = _env("RAG_GOOGLE_CLIENT_ID", "")
     google_client_secret: str = _env("RAG_GOOGLE_CLIENT_SECRET", "")
 

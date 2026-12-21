@@ -72,7 +72,27 @@ const errText = (data, status) => {
 };
 const errCodeOf = (data) => (typeof data?.detail === "object" ? data.detail.code : undefined);
 const fmtReset = (ts) => ts ? `${new Date(ts * 1000).toISOString().slice(11, 16)} UTC` : "";
-const quotaLeft = (u) => u?.usage?.remaining;
+// Compact token counts: 950, 7.2k, 184k, 1.2M.
+const fmtTokens = (n) => {
+  n = Math.max(0, Math.round(n || 0));
+  if (n < 1000) return String(n);
+  if (n < 10000) return `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  if (n < 1e6) return `${Math.round(n / 1000)}k`;
+  return `${(n / 1e6).toFixed(1).replace(/\.0$/, "")}M`;
+};
+// Today's token budget as one line; null limit (0) means no daily limit.
+const usageLine = (u) => !u ? ""
+  : u.remaining == null ? `No daily token limit · ${fmtTokens(u.used)} used today`
+  : u.remaining === 0 ? `Daily token limit reached (${fmtTokens(u.limit)}) · resets ${fmtReset(u.resets_at)}`
+  : `${fmtTokens(u.remaining)} of ${fmtTokens(u.limit)} tokens left today · resets ${fmtReset(u.resets_at)}`;
+// A thin bar of the budget left: full at the start of the day, empty when spent.
+const usageMeter = (u) => {
+  if (!u || u.remaining == null || !u.limit) return null;
+  const pct = Math.max(0, Math.min(100, (u.remaining / u.limit) * 100));
+  return h("span", { class: `quota-meter${pct <= 10 ? " low" : ""}`, role: "meter", "aria-label": "Tokens left today",
+    "aria-valuemin": "0", "aria-valuemax": String(u.limit), "aria-valuenow": String(u.remaining) },
+    h("span", { class: "quota-fill", style: `width:${pct.toFixed(1)}%` }));
+};
 const thread = $("#thread");
 const scroller = $("#scroller");
 const input = $("#input");
@@ -121,11 +141,9 @@ function renderAccount() {
   if (topSignin) topSignin.hidden = !pub || !!user || admin;
   if (user && box && !admin) {
     $("#account-name").textContent = user.name;
-    const u = user.usage;
-    const meta = user.status === "pending" ? "Awaiting administrator approval"
-      : user.status === "disabled" ? "Account disabled"
-      : u ? `${u.remaining} of ${u.limit} questions left today · resets ${fmtReset(u.resets_at)}` : user.email;
-    $("#account-meta").textContent = `${user.email} · ${meta}`;
+    const meta = user.status === "disabled" ? "Account disabled" : usageLine(user.usage);
+    $("#account-meta").replaceChildren(h("span", {}, meta ? `${user.email} · ${meta}` : user.email),
+      user.status === "disabled" ? null : usageMeter(user.usage));
   }
   // Sign-in screen status box + tab visibility.
   renderSigninStatus();
@@ -137,18 +155,14 @@ function renderAccount() {
       note.hidden = false;
       note.replaceChildren(h("span", {}, "You're browsing without an account — the library and cited passages are open, but asking needs an account."),
         h("a", { href: "#signin" }, "Sign in to ask"));
-    } else if (user.status === "pending") {
-      note.hidden = false;
-      note.replaceChildren(h("span", {}, "Your account is awaiting approval from the administrator. Asking unlocks once you're approved — browsing stays open meanwhile."));
     } else if (user.status === "disabled") {
       note.hidden = false;
       note.textContent = "This account is disabled. Contact the administrator.";
-    } else if (user.usage && user.usage.remaining === 0) {
+    } else if (user.usage && user.usage.remaining != null) {
+      // Research uses roughly 10x the tokens of a chat answer, so say so when the budget is low.
       note.hidden = false;
-      note.textContent = `Daily question limit reached (${user.usage.limit} per day). It resets at ${fmtReset(user.usage.resets_at)}.`;
-    } else if (user.usage) {
-      note.hidden = false;
-      note.textContent = `${user.usage.remaining} of ${user.usage.limit} questions left today (resets ${fmtReset(user.usage.resets_at)}).`;
+      const hint = user.usage.remaining === 0 ? "" : user.usage.remaining < 0.25 * user.usage.limit ? " Research mode uses far more than a chat answer." : "";
+      note.replaceChildren(usageMeter(user.usage), h("span", {}, `${usageLine(user.usage)}.${hint}`));
     } else note.hidden = true;
   }
 }
@@ -164,7 +178,7 @@ function renderSigninStatus() {
     if (tabs) tabs.hidden = true;
     $("#login-form").hidden = true; $("#register-form").hidden = true;
     box.replaceChildren(h("b", {}, "You're signed in as the administrator."),
-      h("p", { class: "muted", style: "margin:0" }, "Administrators are exempt from the daily question limit."),
+      h("p", { class: "muted", style: "margin:0" }, "Administrators are exempt from the daily token limit."),
       h("div", { class: "form-actions" }, h("a", { class: "btn btn-primary btn-sm", href: "#/" }, "Go ask"), h("a", { class: "btn btn-sm", href: "#settings" }, "Settings")));
     return;
   }
@@ -176,10 +190,7 @@ function renderSigninStatus() {
   box.hidden = false;
   if (tabs) tabs.hidden = true;
   $("#login-form").hidden = true; $("#register-form").hidden = true;
-  const u = user.usage;
-  const line = user.status === "pending" ? "Your account is awaiting approval from the administrator. The library is open to browse; asking unlocks once you're approved."
-    : user.status === "disabled" ? "This account is disabled. Contact the administrator."
-    : u ? `${u.remaining} of ${u.limit} questions left today · resets ${fmtReset(u.resets_at)}.` : "";
+  const line = user.status === "disabled" ? "This account is disabled. Contact the administrator." : usageLine(user.usage);
   box.replaceChildren(h("b", {}, `${user.name} (${user.email})`),
     h("p", { class: "muted", style: "margin:0" }, line),
     h("div", { class: "form-actions" },
@@ -1526,7 +1537,7 @@ $("#composer").addEventListener("submit", async (e) => {
   if (state.busy) { state.abort?.abort(); return; }
   const question = input.value.trim();
   if (!question) return;
-  // Public mode: only approved accounts may execute. Browsing stays open.
+  // Public mode: only signed-in accounts may execute. Browsing stays open.
   if (state.info?.public_mode && !state.info?.admin) {
     const user = state.user;
     if (!user) {
@@ -1535,21 +1546,12 @@ $("#composer").addEventListener("submit", async (e) => {
       location.hash = "#signin";
       return;
     }
-    if (user.status === "pending") {
-      const note = $("#auth-note");
-      if (note) { note.hidden = false; note.textContent = "Your account is awaiting approval — asking unlocks once the administrator approves it."; }
-      return;
-    }
-    if (user.status !== "active") {
+    if (user.status === "disabled") {
       const note = $("#auth-note");
       if (note) { note.hidden = false; note.textContent = "This account is disabled. Contact the administrator."; }
       return;
     }
-    if (user.usage && user.usage.remaining === 0) {
-      const note = $("#auth-note");
-      if (note) { note.hidden = false; note.textContent = `Daily question limit reached (${user.usage.limit} per day). It resets at ${fmtReset(user.usage.resets_at)}.`; }
-      return;
-    }
+    if (user.usage && user.usage.remaining === 0) { renderAccount(); return; }  // the note already says when it resets
   }
   input.value = "";
   autosize();
@@ -1599,7 +1601,10 @@ async function ask(question) {
             turn.convId = ev.id;
             turn.runIndex = ev.run_index;
             $("#topbar-title").textContent = question;
-          } else turn.handle(ev);
+          } else {
+            turn.handle(ev);
+            if (ev.type === "llm_end") chargeLive(ev.usage);
+          }
         }
       }
     }
@@ -1612,6 +1617,16 @@ async function ask(question) {
     loadConversations();
     refreshAuth();
   }
+}
+
+// Move the budget meter as the answer is generated; the server's count (refreshed when the run ends) wins.
+function chargeLive(usage) {
+  const u = state.user?.usage;
+  if (!u || !usage) return;
+  const used = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].reduce((n, k) => n + (usage[k] || 0), 0);
+  u.used += used;
+  if (u.remaining != null) u.remaining = Math.max(0, u.limit - u.used);
+  renderAccount();
 }
 
 async function loadConversations() {
@@ -1796,7 +1811,7 @@ function renderLibrary(info = state.info, filter = "") {
 $("#library-filter-input")?.addEventListener("input", (e) => renderLibrary(state.info, e.target.value));
 
 // ---------------------------------------------------------------------------
-// Sign-in screen: login, register (pending until approved), sign out
+// Sign-in screen: login, register (ready to ask at once), sign out
 // ---------------------------------------------------------------------------
 function switchAuthTab(which) {
   const login = which === "login";
@@ -1864,13 +1879,13 @@ $("#register-form")?.addEventListener("submit", async (e) => {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) { showFormError("#register-error", errText(data, res.status)); return; }
     $("#register-password").value = "";
-    await afterAuth(data.user);  // pending: lands on chat with the awaiting-approval note
+    await afterAuth(data.user);  // ready to ask right away
   } catch (err) { showFormError("#register-error", err.message); }
   finally { btn.disabled = false; }
 });
 
 // ---------------------------------------------------------------------------
-// Settings: user accounts (approve sign-ups, disable, reset passwords)
+// Settings: user accounts (disable, reset passwords, delete)
 // ---------------------------------------------------------------------------
 const usersState = { users: [] };
 
@@ -1890,9 +1905,6 @@ function userCard(entry) {
     else alert(errText(await res.json().catch(() => ({})), res.status));
   };
   const buttons = [];
-  if (u.status === "pending") {
-    buttons.push(h("button", { class: "btn btn-primary btn-sm", type: "button", onclick: () => act(`/api/admin/users/${encodeURIComponent(u.id)}/approve`) }, "Approve"));
-  }
   if (u.status === "active") {
     buttons.push(h("button", { class: "btn btn-sm", type: "button", onclick: () => act(`/api/admin/users/${encodeURIComponent(u.id)}/disable`) }, "Disable"));
   }
@@ -1903,25 +1915,24 @@ function userCard(entry) {
     const pw = window.prompt(`New password for ${u.email} (at least 8 characters):`);
     if (pw) act(`/api/admin/users/${encodeURIComponent(u.id)}/reset-password`, { body: { password: pw } });
   } }, "Reset password"));
-  const delBtn = h("button", { class: "btn btn-sm", type: "button" }, u.status === "pending" ? "Reject" : "Delete");
+  const delBtn = h("button", { class: "btn btn-sm", type: "button" }, "Delete");
   delBtn.addEventListener("click", () => {
     if (!delBtn.classList.contains("confirm")) {
       delBtn.classList.add("confirm"); delBtn.textContent = "Really?";
-      setTimeout(() => { delBtn.classList.remove("confirm"); delBtn.textContent = u.status === "pending" ? "Reject" : "Delete"; }, 3000);
+      setTimeout(() => { delBtn.classList.remove("confirm"); delBtn.textContent = "Delete"; }, 3000);
       return;
     }
     act(`/api/admin/users/${encodeURIComponent(u.id)}`, { method: "DELETE" });
   });
   buttons.push(delBtn);
-  const pillClass = u.status === "active" ? "pill ok" : u.status === "pending" ? "pill" : "pill err";
-  return h("article", { class: `user-card${u.status === "pending" ? " pending" : ""}` },
+  const pillClass = u.status === "active" ? "pill ok" : "pill err";
+  return h("article", { class: "user-card" },
     h("div", { class: "user-head" }, h("h3", {}, u.name), h("span", { class: pillClass }, u.status)),
     h("div", { class: "user-meta" },
       h("span", {}, u.email),
       u.google ? h("span", { class: "pill", title: "Signs in with Google" }, u.password ? "Google + password" : "Google") : null,
       h("span", {}, `signed up ${fmtWhen(u.created_at)}`),
-      u.approved_at ? h("span", {}, `approved ${fmtWhen(u.approved_at)}`) : null,
-      usage ? h("span", {}, `${usage.used}/${usage.limit} used today`) : null),
+      usage ? h("span", {}, `${fmtTokens(usage.used)}${usage.limit ? ` / ${fmtTokens(usage.limit)}` : ""} tokens today · ${usage.questions} question${usage.questions === 1 ? "" : "s"}`) : null),
     h("div", { class: "user-actions" }, ...buttons));
 }
 
@@ -1930,13 +1941,10 @@ function renderUsers() {
   if (!list) return;
   list.replaceChildren(...usersState.users.map(userCard));
   const empty = $("#users-empty"), count = $("#users-count");
-  const pending = usersState.users.filter((e) => e.user.status === "pending").length;
   if (empty) empty.hidden = usersState.users.length > 0;
-  if (count) count.textContent = usersState.users.length ? `${usersState.users.length} account${usersState.users.length === 1 ? "" : "s"}${pending ? ` · ${pending} pending` : ""}` : "";
-  const badge = $("#nav-pending-count");
-  if (badge) { badge.textContent = pending ? `${pending} to approve` : ""; badge.hidden = !pending; }
+  if (count) count.textContent = usersState.users.length ? `${usersState.users.length} account${usersState.users.length === 1 ? "" : "s"}` : "";
   const lim = $("#users-limit");
-  if (lim && state.info) lim.textContent = String(state.info.user_daily_limit ?? 3);
+  if (lim && state.info) lim.textContent = state.info.user_daily_tokens ? `${fmtTokens(state.info.user_daily_tokens)} tokens` : "unlimited tokens";
 }
 
 $("#user-create-form")?.addEventListener("submit", async (e) => {
